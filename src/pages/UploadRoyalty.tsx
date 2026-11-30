@@ -64,6 +64,11 @@ interface ValidationError {
   severity: 'error' | 'warning';
 }
 
+interface SourceCsvRow {
+  row: number;
+  values: string[];
+}
+
 interface BalanceUpdate {
   label: string;
   amount: number;
@@ -143,6 +148,9 @@ export default function UploadRoyalty() {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [parsedData, setParsedData] = useState<RoyaltyRow[]>([]);
   const [parseErrors, setParseErrors] = useState<ValidationError[]>([]);
+  const [sourceCsvHeaders, setSourceCsvHeaders] = useState<string[]>([]);
+  const [sourceCsvRows, setSourceCsvRows] = useState<SourceCsvRow[]>([]);
+  const [parsedRowNumbers, setParsedRowNumbers] = useState<number[]>([]);
   const [revenueSplitPreview, setRevenueSplitPreview] = useState<RevenueSplitPreview[]>([]);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
@@ -196,11 +204,16 @@ export default function UploadRoyalty() {
     }
   };
 
-  const parseCSV = (text: string): { data: RoyaltyRow[]; errors: ValidationError[]; rowNumbers: number[] } => {
+  const parseCSV = (text: string): { data: RoyaltyRow[]; errors: ValidationError[]; rowNumbers: number[]; headers: string[]; sourceRows: SourceCsvRow[] } => {
     const errors: ValidationError[] = [];
     const data: RoyaltyRow[] = [];
     const rowNumbers: number[] = [];
     const records: { values: string[]; line: number }[] = [];
+    const result = () => ({
+      data, errors, rowNumbers,
+      headers: records[0]?.values ?? [],
+      sourceRows: records.slice(1).map(record => ({ row: record.line, values: record.values })),
+    });
     const csv = text.replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '');
     let values: string[] = [];
     let field = '';
@@ -222,7 +235,7 @@ export default function UploadRoyalty() {
           inQuotes = true;
         } else {
           errors.push({ row: line, field: 'csv', message: 'Tanda kutip CSV tidak valid', severity: 'error' });
-          return { data, errors, rowNumbers };
+          return result();
         }
       } else if (!inQuotes && (character === ',' || character === '\n')) {
         values.push(field.trim());
@@ -237,7 +250,7 @@ export default function UploadRoyalty() {
       } else {
         if (quoteClosed) {
           errors.push({ row: line, field: 'csv', message: 'Karakter setelah tanda kutip CSV tidak valid', severity: 'error' });
-          return { data, errors, rowNumbers };
+          return result();
         }
         field += character;
         if (character === '\n') line++;
@@ -245,21 +258,21 @@ export default function UploadRoyalty() {
     }
     if (inQuotes) {
       errors.push({ row: recordLine, field: 'csv', message: 'Tanda kutip CSV tidak ditutup', severity: 'error' });
-      return { data, errors, rowNumbers };
+      return result();
     }
     values.push(field.trim());
     if (values.some(value => value !== '')) records.push({ values, line: recordLine });
 
     if (records.length < 2) {
       errors.push({ row: 0, field: 'file', message: 'File CSV kosong atau tidak memiliki data', severity: 'error' });
-        return { data, errors, rowNumbers };
+        return result();
     }
 
     const headers = records[0].values.map(header => header.toLowerCase());
     const missingColumns = REQUIRED_COLUMNS.filter(column => !headers.includes(column));
     if (missingColumns.length > 0) {
       errors.push({ row: 1, field: 'header', message: 'Kolom yang diperlukan tidak ditemukan: ' + missingColumns.join(', '), severity: 'error' });
-        return { data, errors, rowNumbers };
+        return result();
     }
     const getIndex = (name: string) => headers.indexOf(name);
 
@@ -374,7 +387,47 @@ export default function UploadRoyalty() {
       }
     }
 
-    return { data, errors, rowNumbers };
+    return result();
+  };
+
+  const downloadErrorCSV = () => {
+    if (!sourceCsvHeaders.length || !sourceCsvRows.length) return;
+
+    const errorsByRow = new Map<number, ValidationError[]>();
+    parseErrors.filter(error => error.severity === 'error').forEach(error => {
+      const errors = errorsByRow.get(error.row) ?? [];
+      errors.push(error);
+      errorsByRow.set(error.row, errors);
+    });
+
+    const descriptionColumns = new Set(sourceCsvHeaders.flatMap((header, index) =>
+      header.trim().toLowerCase() === 'deskripsi error' ? [index] : []));
+    const headers = sourceCsvHeaders.filter((_, index) => !descriptionColumns.has(index));
+    const failedRows = sourceCsvRows.filter(row => errorsByRow.has(row.row));
+    const rowsToExport = failedRows.length ? failedRows : sourceCsvRows;
+    const fileErrors = [...(errorsByRow.get(0) ?? []), ...(errorsByRow.get(1) ?? [])];
+    const escapeCell = (value: string) => {
+      const safeValue = /^\s*[=+@]/.test(value) || (/^\s*-/.test(value) && !/^-[\d.,]+$/.test(value))
+        ? `'${value}` : value;
+      return `"${safeValue.replace(/"/g, '""')}"`;
+    };
+    const lines = [
+      ['Deskripsi Error', ...headers].map(escapeCell).join(','),
+      ...rowsToExport.map(row => {
+        const descriptions = (errorsByRow.get(row.row) ?? (failedRows.length ? [] : fileErrors)).map(error =>
+          `${error.row < 2 ? 'File' : `Baris ${row.row}`} - ${error.field}: ${error.message}`);
+        const description = descriptions.length ? descriptions.join(' | ') : 'Periksa header atau struktur file.';
+        return [description, ...row.values.filter((_, index) => !descriptionColumns.has(index))].map(escapeCell).join(',');
+      }),
+    ];
+
+    const blob = new Blob([`\uFEFF${lines.join('\r\n')}`], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `royalty-errors-${new Date().toISOString().slice(0, 10)}.csv`;
+    anchor.click();
+    URL.revokeObjectURL(url);
   };
 
   const calculateRevenueSplitPreview = (data: RoyaltyRow[]): RevenueSplitPreview[] => {
@@ -527,6 +580,9 @@ export default function UploadRoyalty() {
     setSelectedFile(file);
     setParsedData([]);
     setParseErrors([]);
+    setSourceCsvHeaders([]);
+    setSourceCsvRows([]);
+    setParsedRowNumbers([]);
     setRevenueSplitPreview([]);
     setLastUploadResult(null);
     setIsrcMatchResults([]);
@@ -538,9 +594,12 @@ export default function UploadRoyalty() {
     reader.onload = async (e) => {
       const text = e.target?.result as string;
       if (selectionId !== checkRequestRef.current) return;
-      const { data, errors, rowNumbers } = parseCSV(text);
+      const { data, errors, rowNumbers, headers, sourceRows } = parseCSV(text);
       setParsedData(data);
       setParseErrors(errors);
+      setSourceCsvHeaders(headers);
+      setSourceCsvRows(sourceRows);
+      setParsedRowNumbers(rowNumbers);
       
       // Calculate revenue split preview
       if (data.length > 0) {
@@ -628,7 +687,20 @@ export default function UploadRoyalty() {
         const response = 'context' in error ? error.context : undefined;
         if (response instanceof Response) {
           const details = await response.clone().json().catch(() => null);
-          if (details && typeof details.error === 'string') throw new Error(details.error);
+          if (details && typeof details.error === 'string') {
+            const serverError = details.error as string;
+            const match = serverError.match(/^Row (\d+):\s*(.*)$/i);
+            if (match) {
+              const sourceRow = parsedRowNumbers[Number(match[1]) - 1];
+              if (sourceRow) {
+                setParseErrors(previous => [
+                  ...previous.filter(error => !(error.row === sourceRow && error.field === 'server')),
+                  { row: sourceRow, field: 'server', message: match[2], severity: 'error' },
+                ]);
+              }
+            }
+            throw new Error(serverError);
+          }
         }
         throw error;
       }
@@ -639,6 +711,15 @@ export default function UploadRoyalty() {
       if (!data.success) {
         // Handle validation errors from server
         if (data.validationErrors && data.validationErrors.length > 0) {
+          const serverErrors = data.validationErrors.map((error: ValidationError) => ({
+            ...error,
+            row: parsedRowNumbers[error.row - 1] ?? error.row,
+            severity: 'error' as const,
+          }));
+          setParseErrors(previous => [
+            ...previous.filter(error => error.field !== 'server'),
+            ...serverErrors,
+          ]);
           const errorMessages = data.validationErrors.slice(0, 5).map(
             (err: ValidationError) => `Baris ${err.row}: ${err.field} - ${err.message}`
           );
@@ -687,6 +768,9 @@ export default function UploadRoyalty() {
       setSelectedFile(null);
       setParsedData([]);
       setParseErrors([]);
+      setSourceCsvHeaders([]);
+      setSourceCsvRows([]);
+      setParsedRowNumbers([]);
       setReplaceExisting(false);
       setReplaceMode('filename_period');
       fetchUploadHistory();
@@ -767,6 +851,8 @@ export default function UploadRoyalty() {
   } : null;
 
   const matchByRow = new Map(isrcMatchResults.map(result => [result.rowNumber, result]));
+  const canDownloadErrorCSV = sourceCsvHeaders.length > 0 && sourceCsvRows.length > 0 &&
+    !parseErrors.some(error => error.field === 'csv' && /tanda kutip|karakter setelah/i.test(error.message));
   const dialogErrors = (errorDialogMode === 'label' ? parseErrors.filter(error => error.field === 'label' && matchByRow.get(error.row)?.labelMismatch) : parseErrors.filter(error => error.severity === 'error'))
     .filter(error => `${error.row} ${error.field} ${error.message}`.toLowerCase().includes(errorSearch.trim().toLowerCase()));
 
@@ -989,6 +1075,15 @@ export default function UploadRoyalty() {
                         <Button type="button" variant="outline" size="sm" className="mb-2" aria-label="Lihat semua error validasi" onClick={() => { setErrorSearch(''); setErrorDialogMode('all'); }}>
                           Read more · {parseErrors.filter(e => e.severity === 'error').length}
                         </Button>
+                        <Button type="button" variant="outline" size="sm" className="mb-2 ml-2" onClick={downloadErrorCSV} disabled={!canDownloadErrorCSV || isCheckingISRC}>
+                          <Download className="mr-2 h-4 w-4" />
+                          Unduh Error CSV
+                        </Button>
+                        {canDownloadErrorCSV ? (
+                          <p className="mb-2 text-xs text-muted-foreground">Hanya baris error yang diunduh; baris valid tidak ikut saat file ini diunggah ulang. Kolom deskripsi diabaikan saat impor.</p>
+                        ) : (
+                          <p className="mb-2 text-xs text-muted-foreground">File CSV rusak atau belum memiliki baris yang bisa dibaca. Perbaiki file asli terlebih dahulu.</p>
+                        )}
                         <ul className="text-sm text-red-300 space-y-1">
                           {parseErrors.filter(e => e.severity === 'error').slice(0, 5).map((error, index) => (
                             <li key={index} className="flex items-start gap-2">
@@ -1328,6 +1423,9 @@ export default function UploadRoyalty() {
                         setSelectedFile(null);
                         setParsedData([]);
                         setParseErrors([]);
+                        setSourceCsvHeaders([]);
+                        setSourceCsvRows([]);
+                        setParsedRowNumbers([]);
                         setRevenueSplitPreview([]);
                         setIsrcMatchResults([]);
                         setCatalogCheckError(null);
