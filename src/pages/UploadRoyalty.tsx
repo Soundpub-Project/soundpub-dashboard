@@ -107,7 +107,16 @@ interface ISRCMatchResult {
   labelName?: string;
   labelId?: string;
   artistUserId?: string;
+  labelMismatch?: boolean;
+  labelValid: boolean;
+  rowNumber: number;
 }
+
+const normalizeISRC = (value: string) => value.replace(/-/g, '').toUpperCase();
+const labelNameKey = (value: string) => {
+  const name = value.trim().replace(/\s+/g, ' ').toLowerCase();
+  return ['soundpub', 'soundpub music', 'soundpub music ecosystem'].includes(name) ? 'soundpub music' : name;
+};
 
 // ISRC is the primary key for matching (per-song royalties)
 const REQUIRED_COLUMNS = [
@@ -149,6 +158,8 @@ export default function UploadRoyalty() {
   } | null>(null);
   const [isrcMatchResults, setIsrcMatchResults] = useState<ISRCMatchResult[]>([]);
   const [isCheckingISRC, setIsCheckingISRC] = useState(false);
+  const [catalogCheckError, setCatalogCheckError] = useState<string | null>(null);
+  const checkRequestRef = useRef(0);
   const [replaceExisting, setReplaceExisting] = useState(false);
   const [replaceMode, setReplaceMode] = useState<'filename_period' | 'period'>('filename_period');
 
@@ -181,9 +192,10 @@ export default function UploadRoyalty() {
     }
   };
 
-  const parseCSV = (text: string): { data: RoyaltyRow[]; errors: ValidationError[] } => {
+  const parseCSV = (text: string): { data: RoyaltyRow[]; errors: ValidationError[]; rowNumbers: number[] } => {
     const errors: ValidationError[] = [];
     const data: RoyaltyRow[] = [];
+    const rowNumbers: number[] = [];
     const records: { values: string[]; line: number }[] = [];
     const csv = text.replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '');
     let values: string[] = [];
@@ -206,7 +218,7 @@ export default function UploadRoyalty() {
           inQuotes = true;
         } else {
           errors.push({ row: line, field: 'csv', message: 'Tanda kutip CSV tidak valid', severity: 'error' });
-          return { data, errors };
+          return { data, errors, rowNumbers };
         }
       } else if (!inQuotes && (character === ',' || character === '\n')) {
         values.push(field.trim());
@@ -221,7 +233,7 @@ export default function UploadRoyalty() {
       } else {
         if (quoteClosed) {
           errors.push({ row: line, field: 'csv', message: 'Karakter setelah tanda kutip CSV tidak valid', severity: 'error' });
-          return { data, errors };
+          return { data, errors, rowNumbers };
         }
         field += character;
         if (character === '\n') line++;
@@ -229,21 +241,21 @@ export default function UploadRoyalty() {
     }
     if (inQuotes) {
       errors.push({ row: recordLine, field: 'csv', message: 'Tanda kutip CSV tidak ditutup', severity: 'error' });
-      return { data, errors };
+      return { data, errors, rowNumbers };
     }
     values.push(field.trim());
     if (values.some(value => value !== '')) records.push({ values, line: recordLine });
 
     if (records.length < 2) {
       errors.push({ row: 0, field: 'file', message: 'File CSV kosong atau tidak memiliki data', severity: 'error' });
-      return { data, errors };
+        return { data, errors, rowNumbers };
     }
 
     const headers = records[0].values.map(header => header.toLowerCase());
     const missingColumns = REQUIRED_COLUMNS.filter(column => !headers.includes(column));
     if (missingColumns.length > 0) {
       errors.push({ row: 1, field: 'header', message: 'Kolom yang diperlukan tidak ditemukan: ' + missingColumns.join(', '), severity: 'error' });
-      return { data, errors };
+        return { data, errors, rowNumbers };
     }
     const getIndex = (name: string) => headers.indexOf(name);
 
@@ -352,12 +364,13 @@ export default function UploadRoyalty() {
         };
 
         data.push(row);
+        rowNumbers.push(rowNumber);
       } catch (err) {
         errors.push({ row: rowNumber, field: 'parsing', message: 'Format data tidak valid', severity: 'error' });
       }
     }
 
-    return { data, errors };
+    return { data, errors, rowNumbers };
   };
 
   const calculateRevenueSplitPreview = (data: RoyaltyRow[]): RevenueSplitPreview[] => {
@@ -377,92 +390,114 @@ export default function UploadRoyalty() {
   };
 
   // Check which UPCs/ISRCs from CSV exist in the database
-  const checkISRCsInDatabase = async (data: RoyaltyRow[]) => {
-    if (data.length === 0) return;
-    
+  const checkISRCsInDatabase = async (data: RoyaltyRow[], rowNumbers: number[]) => {
+    if (!data.length) return;
+    const requestId = ++checkRequestRef.current;
     setIsCheckingISRC(true);
+    setCatalogCheckError(null);
     try {
-      // Get unique UPCs and ISRCs from parsed data
-      const uniqueUpcs = [...new Set(data.map(row => row.upc))];
-      const uniqueIsrcs = [...new Set(data.map(row => row.isrc))];
-      
-      // Query releases table for UPC matching
-      const { data: releases, error: releasesError } = await supabase
-        .from('releases')
-        .select('upc, title, label_id, artist_user_id, artist_name');
-      
-      // Query tracks table for ISRC matching
-      const { data: tracks, error: tracksError } = await supabase
-        .from('tracks')
-        .select('isrc, title, artist_name, artist_user_id');
-      
-      // Query profiles for label names
-      const { data: profiles } = await supabase
-        .from('profiles')
-        .select('id, full_name');
-      
-      if (releasesError) console.error('Error checking releases:', releasesError);
-      if (tracksError) console.error('Error checking tracks:', tracksError);
-      
-      // Create maps for lookup
-      const releaseMap = new Map<string, { title: string; labelId: string; labelName: string; artistUserId: string | null; artistName: string }>();
-      const profileMap = new Map<string, string>();
-      
-      (profiles || []).forEach(p => profileMap.set(p.id, p.full_name));
-      
-      (releases || []).forEach(release => {
-        if (release.upc) {
-          releaseMap.set(release.upc, {
-            title: release.title,
-            labelId: release.label_id,
-            labelName: profileMap.get(release.label_id) || '',
-            artistUserId: release.artist_user_id,
-            artistName: release.artist_name,
-          });
+      const variants = [...new Set(data.flatMap(row => {
+        const dashed = row.isrc.slice(0, 2) + '-' + row.isrc.slice(2, 5) + '-' + row.isrc.slice(5, 7) + '-' + row.isrc.slice(7);
+        return [row.isrc, dashed, row.isrc.toLowerCase(), dashed.toLowerCase()];
+      }))];
+      const tracks: { id: string; isrc: string; title: string | null; artist_name: string | null; release_id: string | null; artist_user_id: string | null }[] = [];
+      for (let index = 0; index < variants.length; index += 80) {
+        for (let offset = 0; ; offset += 500) {
+          const { data: page, error } = await supabase.from('tracks')
+            .select('id,isrc,title,artist_name,release_id,artist_user_id')
+            .in('isrc', variants.slice(index, index + 80)).order('id').range(offset, offset + 499);
+          if (error) throw error;
+          tracks.push(...(page || []));
+          if (!page || page.length < 500) break;
         }
-      });
-      
-      const trackMap = new Map<string, { title: string; artist: string; artistUserId: string | null }>();
-      (tracks || []).forEach(track => {
-        if (track.isrc) {
-          const normalizedDbIsrc = track.isrc.replace(/-/g, '').toUpperCase();
-          trackMap.set(normalizedDbIsrc, {
-            title: track.title,
-            artist: track.artist_name,
-            artistUserId: track.artist_user_id,
-          });
+      }
+      const releaseIds = [...new Set(tracks.flatMap(track => track.release_id ? [track.release_id] : []))];
+      const releases: { id: string; label_id: string | null; upc: string | null; title: string }[] = [];
+      for (let index = 0; index < releaseIds.length; index += 80) {
+        for (let offset = 0; ; offset += 500) {
+          const { data: page, error } = await supabase.from('releases')
+            .select('id,label_id,upc,title').in('id', releaseIds.slice(index, index + 80)).order('id').range(offset, offset + 499);
+          if (error) throw error;
+          releases.push(...(page || []));
+          if (!page || page.length < 500) break;
         }
+      }
+      const roles: { user_id: string; role: string }[] = [];
+      for (let offset = 0; ; offset += 500) {
+        const { data: page, error } = await supabase.from('user_roles')
+          .select('user_id,role').in('role', ['label', 'whitelabel']).order('user_id').order('role').range(offset, offset + 499);
+        if (error) throw error;
+        roles.push(...(page || []));
+        if (!page || page.length < 500) break;
+      }
+      const labelIds = [...new Set(roles.map(item => item.user_id))];
+      const labels: { id: string; full_name: string | null }[] = [];
+      for (let index = 0; index < labelIds.length; index += 80) {
+        const { data: page, error } = await supabase.from('profiles')
+          .select('id,full_name').in('id', labelIds.slice(index, index + 80));
+        if (error) throw error;
+        labels.push(...(page || []));
+      }
+      const releaseById = new Map(releases.map(item => [item.id, item]));
+      const labelById = new Map(labels.map(item => [item.id, item]));
+      const labelsByName = new Map<string, typeof labels>();
+      labels.forEach(label => {
+        if (!label.full_name) return;
+        const key = labelNameKey(label.full_name);
+        labelsByName.set(key, [...(labelsByName.get(key) || []), label]);
       });
-      
-      // Build results combining UPC and ISRC matches
-      const results: ISRCMatchResult[] = data.map(row => {
-        const releaseInfo = releaseMap.get(row.upc);
-        const trackInfo = trackMap.get(row.isrc);
-        
+      const tracksByISRC = new Map<string, typeof tracks>();
+      tracks.forEach(track => {
+        const key = normalizeISRC(track.isrc || '');
+        tracksByISRC.set(key, [...(tracksByISRC.get(key) || []), track]);
+      });
+      const errors: ValidationError[] = [];
+      const results: ISRCMatchResult[] = data.map((row, index) => {
+        const rowNumber = rowNumbers[index] ?? index + 2;
+        const matches = tracksByISRC.get(normalizeISRC(row.isrc)) || [];
+        const linked = matches.map(track => ({ track, release: track.release_id ? releaseById.get(track.release_id) : undefined }));
+        const unresolved = linked.some(item => !item.release?.label_id || !labelById.has(item.release.label_id));
+        let labelId: string | undefined;
+        let message: string | undefined;
+        if (row.label_name) {
+          const named = labelsByName.get(labelNameKey(row.label_name)) || [];
+          if (named.length !== 1) message = 'Label pada CSV tidak ditemukan atau ambigu di database';
+          else labelId = named[0].id;
+        } else {
+          const ids = [...new Set(linked.flatMap(item => item.release?.label_id ? [item.release.label_id] : []))];
+          if (ids.length !== 1) message = 'Label tidak dapat ditentukan dari ISRC; isi kolom label_name sesuai katalog';
+          else labelId = ids[0];
+        }
+        if (unresolved) message = 'Track ISRC belum terhubung ke release atau label di katalog';
+        const mismatch = !!(!message && matches.length && labelId && !linked.some(item => item.release?.label_id === labelId));
+        if (mismatch) {
+          const names = [...new Set(linked.flatMap(item => {
+            const name = item.release?.label_id ? labelById.get(item.release.label_id)?.full_name : null;
+            return name ? [name] : [];
+          }))];
+          message = 'ISRC terdaftar pada label ' + (names.join(', ') || 'lain') + ', bukan label yang dipilih pada baris ini';
+        }
+        if (message) errors.push({ row: rowNumber, field: 'label', message: 'ISRC ' + row.isrc + ': ' + message, severity: 'error' });
+        const first = matches[0];
+        const release = first?.release_id ? releaseById.get(first.release_id) : undefined;
         return {
-          isrc: row.isrc,
-          upc: row.upc,
-          existsInTracks: !!trackInfo,
-          existsInReleases: !!releaseInfo,
-          trackTitle: trackInfo?.title,
-          trackArtist: trackInfo?.artist || releaseInfo?.artistName,
-          releaseTitle: releaseInfo?.title,
-          labelName: releaseInfo?.labelName,
-          labelId: releaseInfo?.labelId,
-          artistUserId: trackInfo?.artistUserId || releaseInfo?.artistUserId || undefined,
+          isrc: row.isrc, upc: row.upc, existsInTracks: matches.length > 0, existsInReleases: !!release,
+          trackTitle: first?.title || undefined, trackArtist: first?.artist_name || undefined,
+          releaseTitle: release?.title, labelName: labelId ? labelById.get(labelId)?.full_name || undefined : undefined,
+          labelId, artistUserId: first?.artist_user_id || undefined, labelMismatch: mismatch, labelValid: !message && matches.length > 0, rowNumber,
         };
       });
-      
-      // Deduplicate by ISRC+UPC combination
-      const uniqueResults = Array.from(
-        new Map(results.map(r => [`${r.isrc}-${r.upc}`, r])).values()
-      );
-      
-      setIsrcMatchResults(uniqueResults);
+      if (requestId !== checkRequestRef.current) return;
+      setParseErrors(previous => [...previous.filter(error => error.field !== 'label'), ...errors]);
+      setIsrcMatchResults(results);
     } catch (error) {
-      console.error('Error checking ISRCs/UPCs:', error);
+      console.error('Error checking royalty catalog labels:', error);
+      if (requestId === checkRequestRef.current) {
+        setCatalogCheckError('Katalog ISRC dan label gagal diperiksa. Periksa koneksi/izin database lalu pilih ulang file; impor diblokir.');
+        setIsrcMatchResults([]);
+      }
     } finally {
-      setIsCheckingISRC(false);
+      if (requestId === checkRequestRef.current) setIsCheckingISRC(false);
     }
   };
 
@@ -491,11 +526,15 @@ export default function UploadRoyalty() {
     setRevenueSplitPreview([]);
     setLastUploadResult(null);
     setIsrcMatchResults([]);
+    setCatalogCheckError(null);
+    setIsCheckingISRC(false);
+    const selectionId = ++checkRequestRef.current;
 
     const reader = new FileReader();
     reader.onload = async (e) => {
       const text = e.target?.result as string;
-      const { data, errors } = parseCSV(text);
+      if (selectionId !== checkRequestRef.current) return;
+      const { data, errors, rowNumbers } = parseCSV(text);
       setParsedData(data);
       setParseErrors(errors);
       
@@ -503,12 +542,13 @@ export default function UploadRoyalty() {
       if (data.length > 0) {
         setRevenueSplitPreview(calculateRevenueSplitPreview(data));
         // Check ISRCs in database
-        await checkISRCsInDatabase(data);
+        await checkISRCsInDatabase(data, rowNumbers);
       }
 
       const errorCount = errors.filter(e => e.severity === 'error').length;
       const warningCount = errors.filter(e => e.severity === 'warning').length;
       
+      if (selectionId !== checkRequestRef.current && selectionId + 1 !== checkRequestRef.current) return;
       if (data.length > 0) {
         toast({
           title: 'File Berhasil Diparsing',
@@ -546,7 +586,7 @@ export default function UploadRoyalty() {
   }, []);
 
   const handleUpload = async () => {
-    if (!selectedFile || parsedData.length === 0 || !user || parseErrors.some(error => error.severity === 'error')) return;
+    if (!selectedFile || parsedData.length === 0 || !user || isCheckingISRC || !!catalogCheckError || parseErrors.some(error => error.severity === 'error')) return;
 
     setIsUploading(true);
     setUploadProgress(0);
@@ -1007,12 +1047,12 @@ export default function UploadRoyalty() {
                           <div className="p-3 rounded-lg bg-green-500/10 border border-green-500/30">
                             <div className="flex items-center gap-2 mb-1">
                               <CheckCircle2 className="h-4 w-4 text-green-400" />
-                              <span className="text-sm font-medium text-green-400">ISRC Ditemukan</span>
+                              <span className="text-sm font-medium text-green-400">ISRC dan label cocok</span>
                             </div>
                             <p className="text-2xl font-bold text-green-400">
-                              {isrcMatchResults.filter(r => r.existsInTracks).length}
+                              {isrcMatchResults.filter(r => r.labelValid).length}
                             </p>
-                            <p className="text-xs text-muted-foreground">dari {isrcMatchResults.length} ISRC unik</p>
+                            <p className="text-xs text-muted-foreground">baris dengan ISRC valid dan label tersinkron</p>
                           </div>
                           <div className="p-3 rounded-lg bg-orange-500/10 border border-orange-500/30">
                             <div className="flex items-center gap-2 mb-1">
@@ -1026,14 +1066,30 @@ export default function UploadRoyalty() {
                           </div>
                         </div>
 
+                        {isrcMatchResults.some(result => result.labelMismatch) && (
+                          <div role="alert" className="mb-3 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm">
+                            <p className="font-medium text-destructive mb-2">ISRC terdaftar pada label lain; impor diblokir:</p>
+                            <ul className="space-y-1">
+                              {isrcMatchResults.filter(result => result.labelMismatch).slice(0, 20).map(result => (
+                                <li key={result.rowNumber}>
+                                  Baris {result.rowNumber}: <code>{result.isrc}</code> — label pada CSV tidak cocok dengan label release di katalog.
+                                </li>
+                              ))}
+                            </ul>
+                            {isrcMatchResults.filter(result => result.labelMismatch).length > 20 && (
+                              <p>Dan {isrcMatchResults.filter(result => result.labelMismatch).length - 20} baris lainnya.</p>
+                            )}
+                          </div>
+                        )}
+
                         {/* Details - Matched ISRCs */}
-                        {isrcMatchResults.filter(r => r.existsInTracks).length > 0 && (
+                        {isrcMatchResults.filter(r => r.labelValid).length > 0 && (
                           <div className="mb-3">
                             <p className="text-sm font-medium text-green-400 mb-2">
-                              ✓ ISRC yang cocok dengan database:
+                              ✓ ISRC dan label yang cocok dengan database:
                             </p>
                             <div className="max-h-32 overflow-y-auto space-y-1">
-                              {isrcMatchResults.filter(r => r.existsInTracks).slice(0, 10).map((result, idx) => (
+                              {isrcMatchResults.filter(r => r.labelValid).slice(0, 10).map((result, idx) => (
                                 <div key={idx} className="flex items-center gap-2 text-sm bg-green-500/5 p-2 rounded">
                                   <code className="font-mono text-xs bg-green-500/20 px-1.5 py-0.5 rounded text-green-400">
                                     {result.isrc}
@@ -1044,9 +1100,9 @@ export default function UploadRoyalty() {
                                   </span>
                                 </div>
                               ))}
-                              {isrcMatchResults.filter(r => r.existsInTracks).length > 10 && (
+                              {isrcMatchResults.filter(r => r.labelValid).length > 10 && (
                                 <p className="text-xs text-muted-foreground pl-2">
-                                  ...dan {isrcMatchResults.filter(r => r.existsInTracks).length - 10} ISRC lainnya
+                                  ...dan {isrcMatchResults.filter(r => r.labelValid).length - 10} ISRC lainnya
                                 </p>
                               )}
                             </div>
@@ -1074,7 +1130,7 @@ export default function UploadRoyalty() {
                               </div>
                             </div>
                             <p className="text-xs text-muted-foreground mt-2">
-                              ISRC ini akan tetap diupload, namun tidak terhubung dengan track yang ada.
+                              ISRC ini tidak ditemukan di katalog; pastikan label dan artis di CSV terisi agar server dapat memvalidasi baris.
                             </p>
                           </div>
                         )}
@@ -1230,6 +1286,9 @@ export default function UploadRoyalty() {
                 )}
 
                 {/* Upload Button */}
+                {catalogCheckError && (
+                  <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 p-4 text-sm">{catalogCheckError}</div>
+                )}
                 {parsedData.length > 0 && parseErrors.some(error => error.severity === 'error') && (
                   <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 p-4 text-sm">
                     Import diblokir karena ada baris gagal validasi. Perbaiki file dan unggah ulang; baris valid tidak akan diimpor sebagian.
@@ -1240,7 +1299,7 @@ export default function UploadRoyalty() {
                     <Button
                       className="gradient-primary"
                       onClick={handleUpload}
-                      disabled={isUploading || parseErrors.some(error => error.severity === 'error')}
+                      disabled={isUploading || isCheckingISRC || !!catalogCheckError || parseErrors.some(error => error.severity === 'error')}
                     >
                       <Upload className="h-4 w-4 mr-2" />
                       {replaceExisting ? 'Replace & Import' : 'Import'} {parsedData.length} Data
@@ -1248,10 +1307,14 @@ export default function UploadRoyalty() {
                     <Button
                       variant="outline"
                       onClick={() => {
+                        checkRequestRef.current += 1;
                         setSelectedFile(null);
                         setParsedData([]);
                         setParseErrors([]);
                         setRevenueSplitPreview([]);
+                        setIsrcMatchResults([]);
+                        setCatalogCheckError(null);
+                        setIsCheckingISRC(false);
                       }}
                     >
                       <XCircle className="h-4 w-4 mr-2" />
