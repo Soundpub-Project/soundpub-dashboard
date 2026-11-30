@@ -214,7 +214,7 @@ export default function UploadRoyalty() {
       headers: records[0]?.values ?? [],
       sourceRows: records.slice(1).map(record => ({ row: record.line, values: record.values })),
     });
-    const csv = text.replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '');
+    const csv = text.replace(/^\uFEFF/, '').replace(/^sep=,\r?\n/i, '\n').replace(/\r\n?/g, '\n');
     let values: string[] = [];
     let field = '';
     let inQuotes = false;
@@ -402,7 +402,18 @@ export default function UploadRoyalty() {
 
     const descriptionColumns = new Set(sourceCsvHeaders.flatMap((header, index) =>
       header.trim().toLowerCase() === 'deskripsi error' ? [index] : []));
-    const headers = sourceCsvHeaders.filter((_, index) => !descriptionColumns.has(index));
+    const importColumnOrder = [
+      'period', 'isrc', 'upc', 'title', 'artist', 'label_name',
+      'platform', 'country', 'sales_type', 'sales_unit', 'net_revenue',
+    ];
+    const sourceColumns = sourceCsvHeaders
+      .map((header, index) => ({ header, index }))
+      .filter(({ index }) => !descriptionColumns.has(index));
+    const orderedColumns = [
+      ...importColumnOrder.flatMap(name => sourceColumns.filter(column => column.header.trim().toLowerCase() === name)),
+      ...sourceColumns.filter(column => !importColumnOrder.includes(column.header.trim().toLowerCase())),
+    ];
+    const headers = orderedColumns.map(column => column.header);
     const failedRows = sourceCsvRows.filter(row => errorsByRow.has(row.row));
     const rowsToExport = failedRows.length ? failedRows : sourceCsvRows;
     const fileErrors = [...(errorsByRow.get(0) ?? []), ...(errorsByRow.get(1) ?? [])];
@@ -417,11 +428,11 @@ export default function UploadRoyalty() {
         const descriptions = (errorsByRow.get(row.row) ?? (failedRows.length ? [] : fileErrors)).map(error =>
           `${error.row < 2 ? 'File' : `Baris ${row.row}`} - ${error.field}: ${error.message}`);
         const description = descriptions.length ? descriptions.join(' | ') : 'Periksa header atau struktur file.';
-        return [description, ...row.values.filter((_, index) => !descriptionColumns.has(index))].map(escapeCell).join(',');
+        return [description, ...orderedColumns.map(({ index }) => row.values[index] || '')].map(escapeCell).join(',');
       }),
     ];
 
-    const blob = new Blob([`\uFEFF${lines.join('\r\n')}`], { type: 'text/csv;charset=utf-8' });
+    const blob = new Blob([`\uFEFFsep=,\r\n${lines.join('\r\n')}`], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = url;
