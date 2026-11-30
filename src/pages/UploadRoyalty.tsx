@@ -4,6 +4,8 @@ import { useAuth } from '@/hooks/useAuth';
 import { supabase } from '@/integrations/supabase/client';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
 import { Badge } from '@/components/ui/badge';
@@ -159,6 +161,8 @@ export default function UploadRoyalty() {
   const [isrcMatchResults, setIsrcMatchResults] = useState<ISRCMatchResult[]>([]);
   const [isCheckingISRC, setIsCheckingISRC] = useState(false);
   const [catalogCheckError, setCatalogCheckError] = useState<string | null>(null);
+  const [errorDialogMode, setErrorDialogMode] = useState<'all' | 'label' | null>(null);
+  const [errorSearch, setErrorSearch] = useState('');
   const checkRequestRef = useRef(0);
   const [replaceExisting, setReplaceExisting] = useState(false);
   const [replaceMode, setReplaceMode] = useState<'filename_period' | 'period'>('filename_period');
@@ -762,6 +766,10 @@ export default function UploadRoyalty() {
     uniqueArtists: [...new Set(parsedData.map(r => r.artist))].length,
   } : null;
 
+  const matchByRow = new Map(isrcMatchResults.map(result => [result.rowNumber, result]));
+  const dialogErrors = (errorDialogMode === 'label' ? parseErrors.filter(error => error.field === 'label' && matchByRow.get(error.row)?.labelMismatch) : parseErrors.filter(error => error.severity === 'error'))
+    .filter(error => `${error.row} ${error.field} ${error.message}`.toLowerCase().includes(errorSearch.trim().toLowerCase()));
+
   if (!isAdmin) {
     return null;
   }
@@ -978,6 +986,9 @@ export default function UploadRoyalty() {
                           <XCircle className="h-4 w-4" />
                           Error ({parseErrors.filter(e => e.severity === 'error').length}):
                         </p>
+                        <Button type="button" variant="outline" size="sm" className="mb-2" aria-label="Lihat semua error validasi" onClick={() => { setErrorSearch(''); setErrorDialogMode('all'); }}>
+                          Read more · {parseErrors.filter(e => e.severity === 'error').length}
+                        </Button>
                         <ul className="text-sm text-red-300 space-y-1">
                           {parseErrors.filter(e => e.severity === 'error').slice(0, 5).map((error, index) => (
                             <li key={index} className="flex items-start gap-2">
@@ -1068,16 +1079,22 @@ export default function UploadRoyalty() {
 
                         {isrcMatchResults.some(result => result.labelMismatch) && (
                           <div role="alert" className="mb-3 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm">
-                            <p className="font-medium text-destructive mb-2">ISRC terdaftar pada label lain; impor diblokir:</p>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <p className="font-medium text-destructive">ISRC terdaftar pada label lain; impor diblokir:</p>
+                              <Button type="button" variant="outline" size="sm" aria-label="Lihat semua ketidakcocokan ISRC dan label" onClick={() => { setErrorSearch(''); setErrorDialogMode('label'); }}>
+                                Read more · {isrcMatchResults.filter(result => result.labelMismatch).length}
+                              </Button>
+                            </div>
+                            <p className="mt-2 text-muted-foreground">Buka detail untuk melihat seluruh baris, ISRC, label katalog, dan alasan validasi.</p>
                             <ul className="space-y-1">
-                              {isrcMatchResults.filter(result => result.labelMismatch).slice(0, 20).map(result => (
+                              {isrcMatchResults.filter(result => result.labelMismatch).slice(0, 5).map(result => (
                                 <li key={result.rowNumber}>
                                   Baris {result.rowNumber}: <code>{result.isrc}</code> — label pada CSV tidak cocok dengan label release di katalog.
                                 </li>
                               ))}
                             </ul>
-                            {isrcMatchResults.filter(result => result.labelMismatch).length > 20 && (
-                              <p>Dan {isrcMatchResults.filter(result => result.labelMismatch).length - 20} baris lainnya.</p>
+                            {isrcMatchResults.filter(result => result.labelMismatch).length > 5 && (
+                              <p>Dan {isrcMatchResults.filter(result => result.labelMismatch).length - 5} baris lainnya.</p>
                             )}
                           </div>
                         )}
@@ -1419,6 +1436,41 @@ export default function UploadRoyalty() {
           </CardContent>
         </Card>
       </div>
+      <Dialog open={errorDialogMode !== null} onOpenChange={open => { if (!open) { setErrorDialogMode(null); setErrorSearch(''); } }}>
+        <DialogContent className="flex max-h-[85vh] w-[calc(100vw-2rem)] max-w-4xl flex-col gap-0 overflow-hidden p-0">
+          <DialogHeader className="border-b px-6 py-5 pr-12 text-left">
+            <DialogTitle>{errorDialogMode === 'label' ? 'Detail ketidakcocokan ISRC dan label' : 'Detail error validasi upload'}</DialogTitle>
+            <DialogDescription>
+              {dialogErrors.length} error ditampilkan dari {errorDialogMode === 'label' ? parseErrors.filter(error => error.field === 'label' && matchByRow.get(error.row)?.labelMismatch).length : parseErrors.filter(error => error.severity === 'error').length}. Impor tetap diblokir sampai semua error diperbaiki.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="border-b px-6 py-4">
+            <Input aria-label="Cari detail error" placeholder="Cari nomor baris, ISRC, kolom, atau pesan..." value={errorSearch} onChange={event => setErrorSearch(event.target.value)} />
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
+            {dialogErrors.length ? (
+              <div className="space-y-2">
+                {dialogErrors.map((error, index) => {
+                  const mismatch = error.field === 'label' ? matchByRow.get(error.row) : undefined;
+                  return (
+                    <div key={error.row + '-' + error.field + '-' + index} className="rounded-md border border-destructive/20 bg-destructive/5 p-3 text-sm">
+                      <div className="mb-1 flex flex-wrap items-center gap-2">
+                        <Badge variant="destructive">Baris {error.row}</Badge>
+                        <Badge variant="outline">{error.field}</Badge>
+                        {mismatch && <code className="rounded bg-muted px-2 py-0.5 font-mono text-xs">ISRC {mismatch.isrc}</code>}
+                      </div>
+                      <p className="break-words text-foreground">{error.message}</p>
+                      {mismatch?.labelName && <p className="mt-1 text-muted-foreground">Label pada CSV: {mismatch.labelName}</p>}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="py-10 text-center text-sm text-muted-foreground">Tidak ada error yang cocok dengan pencarian.</p>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
     </DashboardLayout>
   );
 }
