@@ -142,7 +142,9 @@ type CanonicalValues = Record<typeof CANONICAL_COLUMNS[number], string>;
 interface BatchSummary { id: string; original_filename: string; status: 'pending' | 'ready' | 'completed'; revision: number; row_count: number; error_count: number; created_at: string; updated_at: string }
 interface BatchDetail extends BatchSummary { errors: { line: number; message: string; values: Record<string, string> }[] }
 const BATCH_STATUS_LABELS = { pending: 'Pending Perbaikan', ready: 'Siap Diproses', completed: 'Selesai' } as const;
-const csvCell = (value: string) => `"${(/^[\s]*[=+@]/.test(value) || (/^\s*-/.test(value) && !/^-\d+(?:[.,]\d+)*$/.test(value)) ? "'" : '') + value.replace(/"/g, '""')}`;
+const spreadsheetSafeValue = (value: string) =>
+  /^\s*[=+@]/.test(value) || (/^\s*-/.test(value) && !/^-\d+(?:[.,]\d+)*$/.test(value)) ? `'${value}` : value;
+const csvCell = (value: string) => `"${spreadsheetSafeValue(value).replace(/"/g, '""')}"`;
 const canonical = (headers: string[], values: string[]): CanonicalValues => Object.fromEntries(CANONICAL_COLUMNS.map(name => [name, values[headers.findIndex(header => header.trim().toLowerCase() === name)] ?? ''])) as CanonicalValues;
 
 export default function UploadRoyalty() {
@@ -532,7 +534,8 @@ export default function UploadRoyalty() {
         const values = canonical(headers, row.values);
         const original = allowed.get(line)!.values;
         for (const name of CANONICAL_COLUMNS) {
-          if (values[name] === `'${original[name] ?? ''}` && csvCell(original[name] ?? '') !== `"${(original[name] ?? '').replace(/"/g, '""')}"`) values[name] = original[name] ?? '';
+          const originalValue = original[name] ?? '';
+          if (values[name] === spreadsheetSafeValue(originalValue)) values[name] = originalValue;
         }
         return { line, values };
       });
