@@ -186,6 +186,7 @@ export default function UploadRoyalty() {
   const [activeBatch, setActiveBatch] = useState<BatchDetail | null>(null);
   const [batchError, setBatchError] = useState('');
   const [batchBusy, setBatchBusy] = useState(false);
+  const [batchToDelete, setBatchToDelete] = useState<BatchSummary | null>(null);
   const [correctionFile, setCorrectionFile] = useState<File | null>(null);
   const createIdRef = useRef<string | null>(null);
   const filenameRef = useRef<string | null>(null);
@@ -258,6 +259,29 @@ export default function UploadRoyalty() {
     try { await rememberResponse(await invokeBatch({ action: 'finalize', batchId: activeBatch.id, revision: activeBatch.revision })); }
     catch (error) { const message = error instanceof Error ? error.message : 'Finalisasi gagal'; await openBatch(activeBatch.id); setBatchError(message); toast({ title: 'Finalisasi gagal', description: message, variant: 'destructive' }); }
     finally { setBatchBusy(false); }
+  };
+
+  const deletePendingBatch = async () => {
+    if (!batchToDelete || batchBusy) return;
+    const { id, revision } = batchToDelete;
+    setBatchBusy(true);
+    setBatchError('');
+    try {
+      await invokeBatch({ action: 'cancel', batchId: id, revision });
+      setBatches(previous => previous.filter(batch => batch.id !== id));
+      if (activeBatch?.id === id) {
+        setActiveBatch(null);
+        setCorrectionFile(null);
+      }
+      toast({ title: 'Batch royalti dihapus' });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Gagal menghapus batch';
+      toast({ title: 'Gagal menghapus batch', description: message, variant: 'destructive' });
+    } finally {
+      await refreshBatches();
+      setBatchToDelete(null);
+      setBatchBusy(false);
+    }
   };
 
   const parseCSV = (text: string, allowRowControls = false): { data: RoyaltyRow[]; errors: ValidationError[]; rowNumbers: number[]; headers: string[]; sourceRows: SourceCsvRow[] } => {
@@ -1486,7 +1510,39 @@ export default function UploadRoyalty() {
             <div className="max-h-72 space-y-2 overflow-y-auto">
               {batches.map(batch => <div key={batch.id} className="flex flex-wrap items-center justify-between gap-3 rounded border p-3 text-sm">
                 <div className="min-w-0"><p className="font-medium break-all">{batch.original_filename}</p><p className="text-muted-foreground">{new Date(batch.updated_at).toLocaleString('id-ID')} · {batch.row_count} baris · {batch.error_count} error · versi {batch.revision}</p></div>
-                <div className="flex items-center gap-2"><Badge variant="outline">{BATCH_STATUS_LABELS[batch.status]}</Badge><Button variant="outline" size="sm" disabled={batchBusy} onClick={() => void openBatch(batch.id)}>Buka</Button></div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant="outline">{BATCH_STATUS_LABELS[batch.status]}</Badge>
+                  <Button variant="outline" size="sm" disabled={batchBusy} onClick={() => void openBatch(batch.id)}>Buka</Button>
+                  {(batch.status === 'pending' || batch.status === 'ready') && (
+                    <AlertDialog open={batchToDelete?.id === batch.id} onOpenChange={open => {
+                      if (!batchBusy) setBatchToDelete(open ? batch : null);
+                    }}>
+                      <AlertDialogTrigger asChild>
+                        <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" disabled={batchBusy}>
+                          <Trash2 className="mr-2 h-4 w-4" aria-hidden="true" /> Hapus Batch
+                        </Button>
+                      </AlertDialogTrigger>
+                      <AlertDialogContent>
+                        <AlertDialogHeader>
+                          <AlertDialogTitle>Hapus batch royalti?</AlertDialogTitle>
+                          <AlertDialogDescription className="break-words">
+                            Data sementara untuk <strong>{batch.original_filename}</strong> akan dihapus. Saldo dan royalti yang sudah diimpor tetap utuh.
+                          </AlertDialogDescription>
+                        </AlertDialogHeader>
+                        <AlertDialogFooter>
+                          <AlertDialogCancel disabled={batchBusy}>Batal</AlertDialogCancel>
+                          <AlertDialogAction
+                            className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                            disabled={batchBusy}
+                            onClick={event => { event.preventDefault(); void deletePendingBatch(); }}
+                          >
+                            {batchBusy ? 'Menghapus…' : 'Ya, Hapus Batch'}
+                          </AlertDialogAction>
+                        </AlertDialogFooter>
+                      </AlertDialogContent>
+                    </AlertDialog>
+                  )}
+                </div>
               </div>)}
             </div>
             {activeBatch && <div className="space-y-3 rounded-lg border border-primary/30 bg-primary/5 p-4">

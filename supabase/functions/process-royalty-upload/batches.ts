@@ -28,7 +28,7 @@ const CANONICAL_FIELDS = [
   'period', 'isrc', 'upc', 'title', 'artist', 'label_name', 'platform',
   'country', 'sales_type', 'sales_unit', 'net_revenue',
 ] as const
-type BatchStatus = 'pending' | 'ready' | 'completed'
+type BatchStatus = 'pending' | 'ready' | 'completed' | 'cancelled'
 type BatchRecord = {
   id: string
   actor_id: string
@@ -113,7 +113,8 @@ function parseRows(value: unknown): PendingRow[] {
 }
 
 async function getOwned(service: SoundpubClient, actorId: string, batchId: string): Promise<BatchRecord> {
-  const { data, error } = await service.from(TABLE).select('*').eq('id', batchId).eq('actor_id', actorId).maybeSingle()
+  const { data, error } = await service.from(TABLE).select('*').eq('id', batchId).eq('actor_id', actorId)
+    .neq('status', 'cancelled').maybeSingle()
   if (error) throw new Error('Failed to load upload batch')
   if (!data) fail('Upload batch not found', 404)
   return data as BatchRecord
@@ -128,7 +129,7 @@ async function saveRevision(
 ): Promise<BatchRecord> {
   const { data, error } = await service.from(TABLE).update(values)
     .eq('id', batchId).eq('actor_id', actorId).eq('revision', expectedRevision)
-    .neq('status', 'completed').select('*').maybeSingle()
+    .in('status', ['pending', 'ready']).select('*').maybeSingle()
   if (error) throw new Error('Failed to update upload batch')
   if (!data) fail('Upload batch changed; reload and retry', 409)
   return data as BatchRecord
@@ -214,6 +215,7 @@ export async function handleBatch(
     if (!Number.isSafeInteger(limit) || (limit as number) < 1 || (limit as number) > MAX_BATCHES) fail('limit must be between 1 and ' + MAX_BATCHES)
     if (!Number.isSafeInteger(offset) || (offset as number) < 0) fail('offset must be a non-negative integer')
     const { data, error } = await service.from(TABLE).select(SUMMARY_COLUMNS).eq('actor_id', actorId)
+      .neq('status', 'cancelled')
       .order('status', { ascending: false }).order('created_at', { ascending: false }).order('id')
       .range(offset as number, (offset as number) + (limit as number) - 1)
     if (error) throw new Error('Failed to list upload batches')
@@ -237,6 +239,27 @@ export async function handleBatch(
     }
   }
 
+  if (action === 'cancel') {
+    exactFields(body, ['action', 'batchId', 'revision'], 'Request')
+    const batchId = parseBatchId(body.batchId)
+    const revision = parseRevision(body.revision)
+    const { data, error } = await service.from(TABLE).update({
+      status: 'cancelled', revision: revision + 1, rows: [], errors: [],
+      row_count: 0, error_count: 0, result: null, updated_at: new Date().toISOString(),
+    }).eq('id', batchId).eq('actor_id', actorId).eq('revision', revision)
+      .in('status', ['pending', 'ready']).select('id').maybeSingle()
+    if (error) throw new Error('Failed to cancel upload batch')
+    if (data) return { success: true }
+
+    const { data: current, error: lookupError } = await service.from(TABLE).select('status')
+      .eq('id', batchId).eq('actor_id', actorId).maybeSingle()
+    if (lookupError) throw new Error('Failed to check upload batch')
+    if (!current) fail('Batch tidak ditemukan.', 404)
+    if (current.status === 'cancelled') return { success: true }
+    if (current.status === 'completed') fail('Batch sudah selesai dan tidak bisa dihapus di sini.', 409)
+    fail('Versi batch sudah berubah. Periksa daftar sebelum menghapus lagi.', 409)
+  }
+
   if (action === 'create') {
     exactFields(body, ['action', 'batchId', 'filename', 'originalFilename', 'replaceExisting', 'replaceMode', 'rows'], 'Request')
     const batchId = parseBatchId(body.batchId)
@@ -254,6 +277,7 @@ export async function handleBatch(
     if (lookupError) throw new Error('Failed to check upload batch')
     if (existing) {
       const batch = existing as BatchRecord
+      if (batch.status === 'cancelled') fail('Batch sudah dihapus. Pilih ulang CSV untuk membuat batch baru.', 409)
       if (batch.filename !== filename || batch.original_filename !== originalFilename ||
         batch.replace_existing !== replaceExisting || batch.replace_mode !== replaceMode) {
         fail('batchId already exists with different immutable metadata', 409)
