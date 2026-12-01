@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1'
+import { BatchInputError, handleBatch, type PendingRow } from './batches.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -103,6 +104,43 @@ function validateRow(value: unknown, index: number) {
   }
 }
 
+function parseBatchValues(values: PendingRow['values']) {
+  const { sales_unit, net_revenue } = values
+  const units = sales_unit.trim()
+  const revenue = net_revenue.trim()
+  let normalizedRevenue = revenue
+  if (/^-?\d{1,3}(?:\.\d{3})+,\d+$/.test(revenue)) {
+    normalizedRevenue = revenue.replaceAll('.', '').replace(',', '.')
+  } else if (/^-?\d{1,3}(?:,\d{3})+\.\d+$/.test(revenue)) {
+    normalizedRevenue = revenue.replaceAll(',', '')
+  } else if (/^-?\d+,\d+$/.test(revenue)) {
+    normalizedRevenue = revenue.replace(',', '.')
+  }
+  return {
+    ...values,
+    sales_unit: /^-?(?:\d+|\d{1,3}(?:\.\d{3})+)$/.test(units) ? Number(units.replaceAll('.', '')) : NaN,
+    net_revenue: /^-?\d+(?:\.\d+)?$/.test(normalizedRevenue) ? Number(normalizedRevenue) : NaN,
+  }
+}
+
+type RowError = { line: number; message: string }
+
+function collectRows<T, Result>(
+  rows: { line: number; value: T }[],
+  transform: (value: T, line: number) => Result,
+  errors?: RowError[],
+): { line: number; value: Result }[] {
+  return rows.flatMap(({ line, value }) => {
+    try {
+      return [{ line, value: transform(value, line) }]
+    } catch (error) {
+      if (!(error instanceof InputError) || !errors) throw error
+      errors.push({ line, message: error.message.replace(/^Row \d+:\s*/, '') })
+      return []
+    }
+  })
+}
+
 type Profile = { id: string; full_name: string | null; parent_label_id: string | null }
 type Track = { id: string; isrc: string; title: string | null; artist_name: string | null; release_id: string | null; artist_user_id: string | null }
 type Release = { id: string; label_id: string | null; upc: string | null; artist_name: string | null; artist_user_id: string | null }
@@ -131,39 +169,9 @@ async function lookup<T>(client: Client, table: string, columns: string, field: 
   return result
 }
 
-Deno.serve(async (req) => {
-  if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders })
-  if (req.method !== 'POST') return respond({ success: false, error: 'Method not allowed' }, 405)
-
-  try {
-    const authHeader = req.headers.get('Authorization')
-    if (!authHeader || !/^Bearer [^\s]+$/i.test(authHeader)) return respond({ success: false, error: 'Auth required' }, 401)
-    const url = Deno.env.get('SUPABASE_URL')
-    const anonKey = Deno.env.get('SUPABASE_ANON_KEY')
-    const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')
-    if (!url || !anonKey || !serviceKey) throw new Error('Supabase configuration is missing')
-    const userClient = createSoundpubClient(url, anonKey, authHeader)
-    const { data: { user }, error: userError } = await userClient.auth.getUser()
-    if (userError || !user) return respond({ success: false, error: 'Unauthorized' }, 401)
-    const service = createSoundpubClient(url, serviceKey)
-    const { data: isAdmin, error: adminError } = await service.rpc('is_admin', { user_id: user.id })
-    if (adminError) throw new Error('Admin check failed')
-    if (isAdmin !== true) return respond({ success: false, error: 'Admin only' }, 403)
-
-    const body = object(await readBody(req), ['rows', 'filename', 'originalFilename', 'replaceExisting', 'replaceMode', 'idempotencyKey'], 'Request')
-    const filename = text(body.filename, 'filename', 255)
-    const originalFilename = body.originalFilename === undefined ? filename : text(body.originalFilename, 'originalFilename', 255)
-    if (/[\\/]/.test(filename) || /[\\/]/.test(originalFilename) || [filename, originalFilename].some(name => name === '.' || name === '..')) throw new InputError('Filenames must not contain paths')
-    const replaceExisting = body.replaceExisting === undefined ? false : body.replaceExisting
-    if (typeof replaceExisting !== 'boolean') throw new InputError('replaceExisting must be boolean')
-    const replaceMode = body.replaceMode === undefined ? 'filename_period' : body.replaceMode
-    if (replaceMode !== 'filename_period' && replaceMode !== 'period') throw new InputError('Invalid replaceMode')
-    const idempotencyKey = body.idempotencyKey === undefined ? null : text(body.idempotencyKey, 'idempotencyKey', 200)
-    if (idempotencyKey !== null && !/^[A-Za-z0-9._:-]+$/.test(idempotencyKey)) throw new InputError('Invalid idempotencyKey')
-    if (!Array.isArray(body.rows) || body.rows.length === 0 || body.rows.length > 50000) throw new InputError('rows must contain 1 to 50000 records')
-    const rows = body.rows.map(validateRow)
-
-    const isrcVariants = rows.flatMap(row => {
+async function resolveRows(service: Client, rows: { line: number; value: ReturnType<typeof validateRow> }[], errors?: RowError[]) {
+    if (!rows.length) return []
+    const isrcVariants = rows.flatMap(({ value: row }) => {
       const dashed = row.isrc.slice(0, 2) + '-' + row.isrc.slice(2, 5) + '-' + row.isrc.slice(5, 7) + '-' + row.isrc.slice(7)
       return [row.rawISRC, row.isrc, row.isrc.toLowerCase(), dashed, dashed.toLowerCase()]
     })
@@ -181,8 +189,8 @@ Deno.serve(async (req) => {
     const labels = await lookup<Profile>(service, 'profiles', 'id,full_name,parent_label_id', 'id', labelRoles.map(role => role.user_id))
     const labelById = new Map(labels.map(label => [label.id, label]))
 
-    const scopedRows = rows.map((row, index) => {
-      const fail = (message: string): never => { throw new InputError('Row ' + (index + 1) + ': ' + message) }
+    const scopedRows = collectRows(rows, (row, line) => {
+      const fail = (message: string): never => { throw new InputError('Row ' + line + ': ' + message) }
       let labelId = row.label_user_id
       if (labelId && !labelById.has(labelId)) fail('label_user_id is not a label')
       if (row.label_name) {
@@ -200,13 +208,13 @@ Deno.serve(async (req) => {
       const scoped = matches.filter(track => releaseById.get(track.release_id!)!.label_id === labelId)
       if (matches.length && !scoped.length) fail('ISRC does not belong to the resolved label')
       return { row, label: labelById.get(labelId)!, matches: scoped, fail }
-    })
+    }, errors)
 
-    const artists = await lookup<Profile>(service, 'profiles', 'id,full_name,parent_label_id', 'parent_label_id', scopedRows.map(item => item.label.id))
+    const artists = await lookup<Profile>(service, 'profiles', 'id,full_name,parent_label_id', 'parent_label_id', scopedRows.map(item => item.value.label.id))
     const artistRoles = await lookup<{ user_id: string; role: string }>(service, 'user_roles', 'user_id,role', 'user_id', artists.map(artist => artist.id))
     const artistIds = new Set(artistRoles.filter(role => role.role === 'artist').map(role => role.user_id))
     const artistById = new Map(artists.filter(artist => artistIds.has(artist.id)).map(artist => [artist.id, artist]))
-    const resolvedRows = scopedRows.map(({ row, label, matches, fail }) => {
+    return collectRows(scopedRows, ({ row, label, matches, fail }) => {
       const resolveName = (name: string): string => {
         const matches = artists.filter(artist => artistIds.has(artist.id) && artist.parent_label_id === label.id && artist.full_name && normalizeName(artist.full_name) === normalizeName(name))
         if (!name || matches.length !== 1) fail('Artist is unresolved or ambiguous under the resolved label')
@@ -241,7 +249,57 @@ Deno.serve(async (req) => {
         sales_unit: row.sales_unit, net_revenue: row.net_revenue,
         artist_user_id: artistId, label_user_id: label.id,
       }
-    })
+    }, errors).map(({ value }) => value)
+}
+
+Deno.serve(async (req) => {
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders })
+  if (req.method !== 'POST') return respond({ success: false, error: 'Method not allowed' }, 405)
+
+  try {
+    const authHeader = req.headers.get('Authorization')
+    if (!authHeader || !/^Bearer [^\s]+$/i.test(authHeader)) return respond({ success: false, error: 'Auth required' }, 401)
+    const url = Deno.env.get('SUPABASE_URL')
+    const anonKey = Deno.env.get('SUPABASE_ANON_KEY')
+    const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')
+    if (!url || !anonKey || !serviceKey) throw new Error('Supabase configuration is missing')
+    const userClient = createSoundpubClient(url, anonKey, authHeader)
+    const { data: { user }, error: userError } = await userClient.auth.getUser()
+    if (userError || !user) return respond({ success: false, error: 'Unauthorized' }, 401)
+    const service = createSoundpubClient(url, serviceKey)
+    const { data: isAdmin, error: adminError } = await service.rpc('is_admin', { user_id: user.id })
+    if (adminError) throw new Error('Admin check failed')
+    if (isAdmin !== true) return respond({ success: false, error: 'Admin only' }, 403)
+
+    const request = await readBody(req)
+    if (request && typeof request === 'object' && !Array.isArray(request) && 'action' in request) {
+      const result = await handleBatch(request as Record<string, unknown>, service, user.id, async (pending) => {
+        const errors: RowError[] = []
+        const rows = collectRows(pending.map(({ line, values }) => ({ line, value: values })), (values, line) => {
+          if (Object.values(values).some(value => /[\u0000-\u001f\u007f]/.test(value))) {
+            throw new InputError('Nilai mengandung baris baru atau karakter kontrol')
+          }
+          return validateRow(parseBatchValues(values), line - 1)
+        }, errors)
+        const resolvedRows = await resolveRows(service, rows, errors)
+        return { resolvedRows, errors: errors.sort((left, right) => left.line - right.line) }
+      })
+      return respond(result)
+    }
+
+    const body = object(request, ['rows', 'filename', 'originalFilename', 'replaceExisting', 'replaceMode', 'idempotencyKey'], 'Request')
+    const filename = text(body.filename, 'filename', 255)
+    const originalFilename = body.originalFilename === undefined ? filename : text(body.originalFilename, 'originalFilename', 255)
+    if (/[\\/]/.test(filename) || /[\\/]/.test(originalFilename) || [filename, originalFilename].some(name => name === '.' || name === '..')) throw new InputError('Filenames must not contain paths')
+    const replaceExisting = body.replaceExisting === undefined ? false : body.replaceExisting
+    if (typeof replaceExisting !== 'boolean') throw new InputError('replaceExisting must be boolean')
+    const replaceMode = body.replaceMode === undefined ? 'filename_period' : body.replaceMode
+    if (replaceMode !== 'filename_period' && replaceMode !== 'period') throw new InputError('Invalid replaceMode')
+    const idempotencyKey = body.idempotencyKey === undefined ? null : text(body.idempotencyKey, 'idempotencyKey', 200)
+    if (idempotencyKey !== null && !/^[A-Za-z0-9._:-]+$/.test(idempotencyKey)) throw new InputError('Invalid idempotencyKey')
+    if (!Array.isArray(body.rows) || body.rows.length === 0 || body.rows.length > 50000) throw new InputError('rows must contain 1 to 50000 records')
+    const rows = body.rows.map((value, index) => ({ line: index + 1, value: validateRow(value, index) }))
+    const resolvedRows = await resolveRows(service, rows)
 
     const effectiveIdempotencyKey = idempotencyKey || await sha256(JSON.stringify({
       originalFilename,
@@ -258,6 +316,8 @@ Deno.serve(async (req) => {
     if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.success !== 'boolean') throw new Error('Invalid commit response')
     return respond(data)
   } catch (error) {
-    return respond({ success: false, error: error instanceof Error ? error.message : 'Failed to process royalty upload' }, error instanceof InputError ? 400 : 500)
+    const status = error instanceof BatchInputError ? error.status ?? 400 : error instanceof InputError ? 400 : 500
+    if (status === 500) console.error('Royalty upload failed', error)
+    return respond({ success: false, error: status < 500 && error instanceof Error ? error.message : 'Failed to process royalty upload' }, status)
   }
 })

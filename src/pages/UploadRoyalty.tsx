@@ -137,6 +137,13 @@ const REQUIRED_COLUMNS = [
 
 // Optional columns that can be auto-filled from database
 const OPTIONAL_COLUMNS = ['upc', 'artist', 'label_name', 'title', 'sales_type'];
+const CANONICAL_COLUMNS = ['period', 'isrc', 'upc', 'title', 'artist', 'label_name', 'platform', 'country', 'sales_type', 'sales_unit', 'net_revenue'] as const;
+type CanonicalValues = Record<typeof CANONICAL_COLUMNS[number], string>;
+interface BatchSummary { id: string; original_filename: string; status: 'pending' | 'ready' | 'completed'; revision: number; row_count: number; error_count: number; created_at: string; updated_at: string }
+interface BatchDetail extends BatchSummary { errors: { line: number; message: string; values: Record<string, string> }[] }
+const BATCH_STATUS_LABELS = { pending: 'Pending Perbaikan', ready: 'Siap Diproses', completed: 'Selesai' } as const;
+const csvCell = (value: string) => `"${(/^[\s]*[=+@]/.test(value) || (/^\s*-/.test(value) && !/^-\d+(?:[.,]\d+)*$/.test(value)) ? "'" : '') + value.replace(/"/g, '""')}`;
+const canonical = (headers: string[], values: string[]): CanonicalValues => Object.fromEntries(CANONICAL_COLUMNS.map(name => [name, values[headers.findIndex(header => header.trim().toLowerCase() === name)] ?? ''])) as CanonicalValues;
 
 export default function UploadRoyalty() {
   const navigate = useNavigate();
@@ -150,7 +157,6 @@ export default function UploadRoyalty() {
   const [parseErrors, setParseErrors] = useState<ValidationError[]>([]);
   const [sourceCsvHeaders, setSourceCsvHeaders] = useState<string[]>([]);
   const [sourceCsvRows, setSourceCsvRows] = useState<SourceCsvRow[]>([]);
-  const [parsedRowNumbers, setParsedRowNumbers] = useState<number[]>([]);
   const [revenueSplitPreview, setRevenueSplitPreview] = useState<RevenueSplitPreview[]>([]);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
@@ -174,6 +180,13 @@ export default function UploadRoyalty() {
   const checkRequestRef = useRef(0);
   const [replaceExisting, setReplaceExisting] = useState(false);
   const [replaceMode, setReplaceMode] = useState<'filename_period' | 'period'>('filename_period');
+  const [batches, setBatches] = useState<BatchSummary[]>([]);
+  const [activeBatch, setActiveBatch] = useState<BatchDetail | null>(null);
+  const [batchError, setBatchError] = useState('');
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [correctionFile, setCorrectionFile] = useState<File | null>(null);
+  const createIdRef = useRef<string | null>(null);
+  const filenameRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!authLoading && !isAdmin) {
@@ -184,6 +197,7 @@ export default function UploadRoyalty() {
   useEffect(() => {
     if (isAdmin) {
       fetchUploadHistory();
+      void refreshBatches();
     }
   }, [isAdmin]);
 
@@ -204,7 +218,47 @@ export default function UploadRoyalty() {
     }
   };
 
-  const parseCSV = (text: string): { data: RoyaltyRow[]; errors: ValidationError[]; rowNumbers: number[]; headers: string[]; sourceRows: SourceCsvRow[] } => {
+  const invokeBatch = async (body: Record<string, unknown>) => {
+    const { data, error } = await supabase.functions.invoke('process-royalty-upload', { body });
+    if (error) {
+      const response = 'context' in error ? error.context : undefined;
+      const details = response instanceof Response ? await response.clone().json().catch(() => null) : null;
+      throw new Error(details?.error || error.message || 'Permintaan batch gagal');
+    }
+    if (!data?.success) throw new Error(data?.error || 'Permintaan batch gagal');
+    return data;
+  };
+  const refreshBatches = async () => {
+    try { const data = await invokeBatch({ action: 'list' }); setBatches(data.batches || []); }
+    catch (error) { setBatchError(error instanceof Error ? error.message : 'Gagal memuat batch'); }
+  };
+  const openBatch = async (id: string) => {
+    setBatchBusy(true); setCorrectionFile(null);
+    try { const data = await invokeBatch({ action: 'get', batchId: id }); setActiveBatch(data.batch); }
+    catch (error) { setBatchError(error instanceof Error ? error.message : 'Gagal membuka batch'); }
+    finally { setBatchBusy(false); }
+  };
+  const rememberResponse = async (data: any) => {
+    if (data.batch) setActiveBatch(data.batch.errors ? data.batch : null);
+    if (data.result) {
+      const result = data.result;
+      setLastUploadResult({ insertedCount: result.insertedCount ?? 0, totalErrors: result.totalErrors ?? 0, balanceUpdates: result.balanceUpdates || [], managedArtistsCreated: result.managedArtistsCreated, managedArtistsReused: result.managedArtistsReused, replacedUploads: result.replacedUploads, replacedRows: result.replacedRows });
+      void fetchUploadHistory();
+    }
+    await refreshBatches();
+    if (data.batch?.id) await openBatch(data.batch.id);
+    setBatchError(data.processingError || '');
+    toast({ title: data.processingError ? 'Batch perlu tindakan' : data.batch?.status === 'completed' ? 'Batch selesai' : data.batch?.status === 'ready' ? 'Batch siap finalisasi' : 'Batch menunggu koreksi', description: data.processingError || `${data.batch?.error_count ?? 0} baris error`, variant: data.processingError ? 'destructive' : undefined });
+  };
+  const finalizeBatch = async () => {
+    if (!activeBatch || activeBatch.status !== 'ready') return;
+    setBatchBusy(true); setBatchError('');
+    try { await rememberResponse(await invokeBatch({ action: 'finalize', batchId: activeBatch.id, revision: activeBatch.revision })); }
+    catch (error) { const message = error instanceof Error ? error.message : 'Finalisasi gagal'; await openBatch(activeBatch.id); setBatchError(message); toast({ title: 'Finalisasi gagal', description: message, variant: 'destructive' }); }
+    finally { setBatchBusy(false); }
+  };
+
+  const parseCSV = (text: string, allowRowControls = false): { data: RoyaltyRow[]; errors: ValidationError[]; rowNumbers: number[]; headers: string[]; sourceRows: SourceCsvRow[] } => {
     const errors: ValidationError[] = [];
     const data: RoyaltyRow[] = [];
     const rowNumbers: number[] = [];
@@ -214,7 +268,7 @@ export default function UploadRoyalty() {
       headers: records[0]?.values ?? [],
       sourceRows: records.slice(1).map(record => ({ row: record.line, values: record.values })),
     });
-    const csv = text.replace(/^\uFEFF/, '').replace(/^sep=,\r?\n/i, '\n').replace(/\r\n?/g, '\n');
+    const csv = text.replace(/^\uFEFF/, '').replace(/^sep=,\r?\n/i, '').replace(/\r\n?/g, '\n');
     let values: string[] = [];
     let field = '';
     let inQuotes = false;
@@ -238,7 +292,7 @@ export default function UploadRoyalty() {
           return result();
         }
       } else if (!inQuotes && (character === ',' || character === '\n')) {
-        values.push(field.trim());
+        values.push(field);
         field = '';
         quoteClosed = false;
         if (character === '\n') {
@@ -260,7 +314,7 @@ export default function UploadRoyalty() {
       errors.push({ row: recordLine, field: 'csv', message: 'Tanda kutip CSV tidak ditutup', severity: 'error' });
       return result();
     }
-    values.push(field.trim());
+    values.push(field);
     if (values.some(value => value !== '')) records.push({ values, line: recordLine });
 
     if (records.length < 2) {
@@ -268,7 +322,9 @@ export default function UploadRoyalty() {
         return result();
     }
 
-    const headers = records[0].values.map(header => header.toLowerCase());
+    const headers = records[0].values.map(header => header.trim().toLowerCase());
+    const duplicates = headers.filter((header, index) => headers.indexOf(header) !== index);
+    if (duplicates.length) errors.push({ row: 1, field: 'header', message: `Kolom ganda: ${[...new Set(duplicates)].join(', ')}`, severity: 'error' });
     const missingColumns = REQUIRED_COLUMNS.filter(column => !headers.includes(column));
     if (missingColumns.length > 0) {
       errors.push({ row: 1, field: 'header', message: 'Kolom yang diperlukan tidak ditemukan: ' + missingColumns.join(', '), severity: 'error' });
@@ -277,13 +333,14 @@ export default function UploadRoyalty() {
     const getIndex = (name: string) => headers.indexOf(name);
 
     for (let i = 1; i < records.length; i++) {
-      const { values, line: rowNumber } = records[i];
+      const { values: rawValues, line: rowNumber } = records[i];
+      const values = rawValues.map(value => value.trim());
       if (values.length !== headers.length) {
         errors.push({ row: rowNumber, field: 'csv', message: 'Jumlah kolom tidak sesuai header', severity: 'error' });
         continue;
       }
-      if (values.some(value => /[\u0000-\u001f\u007f]/.test(value))) {
-        errors.push({ row: rowNumber, field: 'csv', message: 'Nilai mengandung baris baru atau karakter kontrol yang tidak diterima server', severity: 'error' });
+      if (!allowRowControls && values.some(value => /[\u0000-\u001f\u007f]/.test(value))) {
+        errors.push({ row: rowNumber, field: 'format', message: 'Nilai mengandung baris baru atau karakter kontrol yang tidak diterima server', severity: 'error' });
         continue;
       }
       try {
@@ -415,7 +472,7 @@ export default function UploadRoyalty() {
     ];
     const headers = orderedColumns.map(column => column.header);
     const failedRows = sourceCsvRows.filter(row => errorsByRow.has(row.row));
-    const rowsToExport = failedRows.length ? failedRows : sourceCsvRows;
+    const rowsToExport = failedRows;
     const fileErrors = [...(errorsByRow.get(0) ?? []), ...(errorsByRow.get(1) ?? [])];
     const escapeCell = (value: string) => {
       const safeValue = /^\s*[=+@]/.test(value) || (/^\s*-/.test(value) && !/^-[\d.,]+$/.test(value))
@@ -428,7 +485,7 @@ export default function UploadRoyalty() {
         const descriptions = (errorsByRow.get(row.row) ?? (failedRows.length ? [] : fileErrors)).map(error =>
           `${error.row < 2 ? 'File' : `Baris ${row.row}`} - ${error.field}: ${error.message}`);
         const description = descriptions.length ? descriptions.join(' | ') : 'Periksa header atau struktur file.';
-        return [description, ...orderedColumns.map(({ index }) => row.values[index] || '')].map(escapeCell).join(',');
+        return [description, ...orderedColumns.map(({ index }) => row.values[index] ?? '')].map(escapeCell).join(',');
       }),
     ];
 
@@ -439,6 +496,55 @@ export default function UploadRoyalty() {
     anchor.download = `royalty-errors-${new Date().toISOString().slice(0, 10)}.csv`;
     anchor.click();
     URL.revokeObjectURL(url);
+  };
+
+  const downloadBatchErrors = () => {
+    if (!activeBatch?.errors.length) return;
+    const headers = ['Deskripsi Error', 'ID Batch', 'Versi Batch', 'ID Baris', ...CANONICAL_COLUMNS];
+    const lines = [headers, ...activeBatch.errors.map(error => [error.message, activeBatch.id, String(activeBatch.revision), String(error.line), ...CANONICAL_COLUMNS.map(name => error.values[name] ?? '')])];
+    const blob = new Blob([`\uFEFFsep=,\r\n${lines.map(row => row.map(csvCell).join(',')).join('\r\n')}`], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a'); link.href = url; link.download = `royalty-errors-${activeBatch.id}-v${activeBatch.revision}.csv`; link.click(); URL.revokeObjectURL(url);
+  };
+
+  const repairBatch = async () => {
+    if (!activeBatch || !correctionFile || batchBusy) return;
+    setBatchBusy(true); setBatchError('');
+    try {
+      // Re-fetch before checking revision and currently erroneous IDs.
+      const latest: BatchDetail = (await invokeBatch({ action: 'get', batchId: activeBatch.id })).batch;
+      if (latest.revision !== activeBatch.revision || latest.status !== 'pending') throw new Error('Versi batch berubah. Unduh CSV error terbaru.');
+      const parsed = parseCSV(await correctionFile.text(), true);
+      if (parsed.errors.some(error => error.field === 'csv' || error.field === 'header' || error.field === 'file')) throw new Error('Struktur CSV koreksi tidak valid. Periksa header, jumlah kolom, dan tanda kutip.');
+      const headers = parsed.headers.map(header => header.trim().toLowerCase());
+      const required = ['id batch', 'versi batch', 'id baris', ...CANONICAL_COLUMNS];
+      if (required.some(name => headers.filter(header => header === name).length !== 1)) throw new Error('Kolom identitas atau data kanonis hilang/ganda.');
+      if (parsed.sourceRows.length === 0) throw new Error('CSV koreksi tidak berisi baris.');
+      const allowed = new Map(latest.errors.map(error => [error.line, error]));
+      const seen = new Set<number>();
+      const rows = parsed.sourceRows.map(row => {
+        const value = (name: string) => row.values[headers.indexOf(name)];
+        const lineText = value('id baris');
+        const line = Number(lineText);
+        if (value('id batch') !== latest.id || value('versi batch') !== String(latest.revision)) throw new Error(`Baris CSV ${row.row}: ID atau versi batch tidak cocok.`);
+        if (!/^\d+$/.test(lineText) || !Number.isSafeInteger(line) || !allowed.has(line) || seen.has(line)) throw new Error(`Baris CSV ${row.row}: ID Baris hilang, ganda, atau bukan baris error saat ini.`);
+        seen.add(line);
+        const values = canonical(headers, row.values);
+        const original = allowed.get(line)!.values;
+        for (const name of CANONICAL_COLUMNS) {
+          if (values[name] === `'${original[name] ?? ''}` && csvCell(original[name] ?? '') !== `"${(original[name] ?? '').replace(/"/g, '""')}"`) values[name] = original[name] ?? '';
+        }
+        return { line, values };
+      });
+      await rememberResponse(await invokeBatch({ action: 'repair', batchId: latest.id, revision: latest.revision, rows }));
+      setCorrectionFile(null);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Koreksi gagal';
+      try { const fresh = await invokeBatch({ action: 'get', batchId: activeBatch.id }); setActiveBatch(fresh.batch); }
+      catch { /* Preserve primary repair error. */ }
+      setBatchError(message);
+      toast({ title: 'Koreksi gagal', description: message, variant: 'destructive' });
+    } finally { setBatchBusy(false); }
   };
 
   const calculateRevenueSplitPreview = (data: RoyaltyRow[]): RevenueSplitPreview[] => {
@@ -589,11 +695,12 @@ export default function UploadRoyalty() {
     }
 
     setSelectedFile(file);
+    createIdRef.current = null;
+    filenameRef.current = null;
     setParsedData([]);
     setParseErrors([]);
     setSourceCsvHeaders([]);
     setSourceCsvRows([]);
-    setParsedRowNumbers([]);
     setRevenueSplitPreview([]);
     setLastUploadResult(null);
     setIsrcMatchResults([]);
@@ -610,7 +717,6 @@ export default function UploadRoyalty() {
       setParseErrors(errors);
       setSourceCsvHeaders(headers);
       setSourceCsvRows(sourceRows);
-      setParsedRowNumbers(rowNumbers);
       
       // Calculate revenue split preview
       if (data.length > 0) {
@@ -660,7 +766,7 @@ export default function UploadRoyalty() {
   }, []);
 
   const handleUpload = async () => {
-    if (!selectedFile || parsedData.length === 0 || !user || isCheckingISRC || !!catalogCheckError || parseErrors.some(error => error.severity === 'error')) return;
+    if (!selectedFile || !user || !canStage || isUploading) return;
 
     setIsUploading(true);
     setUploadProgress(0);
@@ -668,112 +774,20 @@ export default function UploadRoyalty() {
     setLastUploadResult(null);
 
     try {
-      // Simulate progress for UX
       setUploadProgress(10);
       setUploadStage('Mengirim data ke server...');
-
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) {
-        throw new Error('No active session');
-      }
-
-      setUploadProgress(20);
-      setUploadStage('Memproses validasi server-side...');
-
-      // Call edge function for server-side validation and processing
-      const { data, error } = await supabase.functions.invoke('process-royalty-upload', {
-        headers: {
-          Authorization: `Bearer ${session.access_token}`,
-        },
-        body: {
-          rows: parsedData,
-          filename: `royalty_${Date.now()}.csv`,
-          originalFilename: selectedFile.name,
-          replaceExisting,
-          replaceMode,
-        },
-      });
-
-      if (error) {
-        const response = 'context' in error ? error.context : undefined;
-        if (response instanceof Response) {
-          const details = await response.clone().json().catch(() => null);
-          if (details && typeof details.error === 'string') {
-            const serverError = details.error as string;
-            const match = serverError.match(/^Row (\d+):\s*(.*)$/i);
-            if (match) {
-              const sourceRow = parsedRowNumbers[Number(match[1]) - 1];
-              if (sourceRow) {
-                setParseErrors(previous => [
-                  ...previous.filter(error => !(error.row === sourceRow && error.field === 'server')),
-                  { row: sourceRow, field: 'server', message: match[2], severity: 'error' },
-                ]);
-              }
-            }
-            throw new Error(serverError);
-          }
-        }
-        throw error;
-      }
-
+      const batchId = createIdRef.current ?? crypto.randomUUID();
+      createIdRef.current = batchId;
+      filenameRef.current ??= `royalty_${Date.now()}.csv`;
+      const data = await invokeBatch({ action: 'create', batchId, filename: filenameRef.current,
+        originalFilename: selectedFile.name, replaceExisting, replaceMode,
+        rows: sourceCsvRows.map(row => ({ line: row.row, values: canonical(sourceCsvHeaders, row.values) })) });
       setUploadProgress(80);
-      setUploadStage('Memperbarui saldo...');
-
-      if (!data.success) {
-        // Handle validation errors from server
-        if (data.validationErrors && data.validationErrors.length > 0) {
-          const serverErrors = data.validationErrors.map((error: ValidationError) => ({
-            ...error,
-            row: parsedRowNumbers[error.row - 1] ?? error.row,
-            severity: 'error' as const,
-          }));
-          setParseErrors(previous => [
-            ...previous.filter(error => error.field !== 'server'),
-            ...serverErrors,
-          ]);
-          const errorMessages = data.validationErrors.slice(0, 5).map(
-            (err: ValidationError) => `Baris ${err.row}: ${err.field} - ${err.message}`
-          );
-          
-          toast({
-            title: 'Validasi Gagal',
-            description: (
-              <div className="space-y-1">
-                {errorMessages.map((msg: string, i: number) => (
-                  <p key={i} className="text-sm">{msg}</p>
-                ))}
-                {data.totalErrors > 5 && (
-                  <p className="text-sm text-muted-foreground">
-                    ...dan {data.totalErrors - 5} error lainnya
-                  </p>
-                )}
-              </div>
-            ),
-            variant: 'destructive',
-          });
-          return;
-        }
-        throw new Error(data.error || 'Upload failed');
-      }
-
+      await rememberResponse(data);
       setUploadProgress(100);
       setUploadStage('Selesai!');
-
-      // Store result for display
-      setLastUploadResult({
-        insertedCount: data.insertedCount,
-        totalErrors: data.totalErrors,
-        balanceUpdates: data.balanceUpdates || [],
-        managedArtistsCreated: data.managedArtistsCreated || 0,
-        managedArtistsReused: data.managedArtistsReused || 0,
-        replacedUploads: data.replacedUploads || 0,
-        replacedRows: data.replacedRows || 0,
-      });
-
-      toast({
-        title: 'Upload Berhasil!',
-        description: `${data.insertedCount} data royalty berhasil diimport`,
-      });
+      createIdRef.current = null;
+      filenameRef.current = null;
 
       // Reset state
       setSelectedFile(null);
@@ -781,13 +795,13 @@ export default function UploadRoyalty() {
       setParseErrors([]);
       setSourceCsvHeaders([]);
       setSourceCsvRows([]);
-      setParsedRowNumbers([]);
+      setRevenueSplitPreview([]);
       setReplaceExisting(false);
       setReplaceMode('filename_period');
       fetchUploadHistory();
 
     } catch (error: any) {
-      console.error('Upload error:', error);
+      setBatchError(`${error.message || 'Permintaan gagal'}. Coba ulang dengan ID batch yang sama; periksa riwayat sebelum mengubah file.`);
       toast({
         title: 'Upload Gagal',
         description: error.message || 'Terjadi kesalahan saat mengimport data',
@@ -864,6 +878,10 @@ export default function UploadRoyalty() {
   const matchByRow = new Map(isrcMatchResults.map(result => [result.rowNumber, result]));
   const canDownloadErrorCSV = sourceCsvHeaders.length > 0 && sourceCsvRows.length > 0 &&
     !parseErrors.some(error => error.field === 'csv' && /tanda kutip|karakter setelah/i.test(error.message));
+  const structuralErrors = parseErrors.some(error => error.field === 'csv' || error.field === 'header' || error.field === 'file');
+  const lossyRows = sourceCsvRows.some(row => row.values.length !== sourceCsvHeaders.length);
+  const isCorrectionCsv = sourceCsvHeaders.some(header => header.trim().toLowerCase() === 'id batch');
+  const canStage = sourceCsvHeaders.length > 0 && sourceCsvRows.length > 0 && !structuralErrors && !lossyRows && !isCorrectionCsv;
   const dialogErrors = (errorDialogMode === 'label' ? parseErrors.filter(error => error.field === 'label' && matchByRow.get(error.row)?.labelMismatch) : parseErrors.filter(error => error.severity === 'error'))
     .filter(error => `${error.row} ${error.field} ${error.message}`.toLowerCase().includes(errorSearch.trim().toLowerCase()));
 
@@ -1412,20 +1430,22 @@ export default function UploadRoyalty() {
                 {catalogCheckError && (
                   <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 p-4 text-sm">{catalogCheckError}</div>
                 )}
-                {parsedData.length > 0 && parseErrors.some(error => error.severity === 'error') && (
+                {canStage && parseErrors.some(error => error.severity === 'error') && (
                   <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 p-4 text-sm">
-                    Import diblokir karena ada baris gagal validasi. Perbaiki file dan unggah ulang; baris valid tidak akan diimpor sebagian.
+                    Batch tetap dapat disimpan untuk koreksi. Semua {sourceCsvRows.length} baris sumber akan dikirim; error tidak hilangkan preview.
                   </div>
                 )}
-                {parsedData.length > 0 && !isUploading && (
+                {lossyRows && <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 p-4 text-sm">Staging diblokir: jumlah kolom baris tidak sesuai header dan pemetaan sumber akan kehilangan data.</div>}
+                {isCorrectionCsv && <div role="alert" className="rounded-lg border border-amber-500/40 bg-amber-500/5 p-4 text-sm">CSV ini milik batch lama. Buka batch terkait di bawah, lalu gunakan Upload CSV Koreksi; jangan buat batch baru.</div>}
+                {canStage && !isUploading && (
                   <div className="flex items-center gap-4">
                     <Button
                       className="gradient-primary"
                       onClick={handleUpload}
-                      disabled={isUploading || isCheckingISRC || !!catalogCheckError || parseErrors.some(error => error.severity === 'error')}
+                      disabled={isUploading || isCheckingISRC || !!catalogCheckError}
                     >
                       <Upload className="h-4 w-4 mr-2" />
-                      {replaceExisting ? 'Replace & Import' : 'Import'} {parsedData.length} Data
+                      Simpan / Import {sourceCsvRows.length} Baris
                     </Button>
                     <Button
                       variant="outline"
@@ -1436,8 +1456,9 @@ export default function UploadRoyalty() {
                         setParseErrors([]);
                         setSourceCsvHeaders([]);
                         setSourceCsvRows([]);
-                        setParsedRowNumbers([]);
                         setRevenueSplitPreview([]);
+                        createIdRef.current = null;
+                        filenameRef.current = null;
                         setIsrcMatchResults([]);
                         setCatalogCheckError(null);
                         setIsCheckingISRC(false);
@@ -1450,6 +1471,28 @@ export default function UploadRoyalty() {
                 )}
               </div>
             )}
+          </CardContent>
+        </Card>
+
+        <Card className="bg-card/50 border-border/50">
+          <CardHeader><CardTitle>Batch Royalti</CardTitle><CardDescription>Buka batch untuk mengunggah koreksi atau mencoba ulang impor.</CardDescription></CardHeader>
+          <CardContent className="space-y-4">
+            <Button variant="outline" onClick={() => void refreshBatches()} disabled={batchBusy}>Muat ulang batch</Button>
+            {batchError && <div role="alert" className="rounded border border-destructive/40 p-3 text-sm text-destructive">{batchError}</div>}
+            {!batches.length && <p className="text-sm text-muted-foreground">Belum ada batch.</p>}
+            <div className="max-h-72 space-y-2 overflow-y-auto">
+              {batches.map(batch => <div key={batch.id} className="flex flex-wrap items-center justify-between gap-3 rounded border p-3 text-sm">
+                <div className="min-w-0"><p className="font-medium break-all">{batch.original_filename}</p><p className="text-muted-foreground">{new Date(batch.updated_at).toLocaleString('id-ID')} · {batch.row_count} baris · {batch.error_count} error · versi {batch.revision}</p></div>
+                <div className="flex items-center gap-2"><Badge variant="outline">{BATCH_STATUS_LABELS[batch.status]}</Badge><Button variant="outline" size="sm" disabled={batchBusy} onClick={() => void openBatch(batch.id)}>Buka</Button></div>
+              </div>)}
+            </div>
+            {activeBatch && <div className="space-y-3 rounded-lg border border-primary/30 bg-primary/5 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2"><div><p className="font-semibold break-all">{activeBatch.original_filename}</p><p className="text-xs text-muted-foreground">ID {activeBatch.id} · versi {activeBatch.revision} · {BATCH_STATUS_LABELS[activeBatch.status]} · {activeBatch.error_count} error</p></div><Button variant="ghost" size="sm" onClick={() => { setActiveBatch(null); setCorrectionFile(null); }}>Tutup</Button></div>
+              {activeBatch.errors?.length > 0 && <><div className="max-h-48 space-y-1 overflow-y-auto text-sm">{activeBatch.errors.map(error => <p key={error.line} className="rounded bg-destructive/5 p-2">Baris {error.line}: {error.message}</p>)}</div><Button variant="outline" onClick={downloadBatchErrors}><Download className="mr-2 h-4 w-4" />Download Error CSV</Button></>}
+              {activeBatch.status === 'pending' && <div className="flex flex-wrap items-end gap-2"><label className="space-y-1 text-sm"><span className="block">Upload CSV Koreksi (boleh sebagian baris error)</span><Input type="file" accept=".csv" onChange={event => setCorrectionFile(event.target.files?.[0] ?? null)} /></label><Button disabled={!correctionFile || batchBusy} onClick={() => void repairBatch()}>{batchBusy ? 'Memproses...' : 'Kirim Koreksi'}</Button></div>}
+              {activeBatch.status === 'ready' && <Button disabled={batchBusy} onClick={() => void finalizeBatch()}>{batchBusy ? 'Memproses...' : 'Coba Finalisasi'}</Button>}
+              {activeBatch.status === 'completed' && <p className="text-sm text-muted-foreground">{activeBatch.row_count} baris telah diproses.</p>}
+            </div>}
           </CardContent>
         </Card>
 
