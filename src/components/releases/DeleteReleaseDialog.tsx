@@ -32,58 +32,8 @@ export function DeleteReleaseDialog({ open, onOpenChange, release, onSuccess }: 
     if (!release) return;
     setLoading(true);
     try {
-      // If release was paid, handle refund by crediting back to user's balance
-      if (isPaid && isAdmin) {
-        const { data: payment } = await supabase
-          .from('release_payments')
-          .select('amount, user_id')
-          .eq('release_id', release.id)
-          .eq('status', 'paid')
-          .maybeSingle();
-
-        if (payment) {
-          // Credit balance back
-          const { data: profile } = await supabase
-            .from('profiles')
-            .select('balance')
-            .eq('id', payment.user_id)
-            .single();
-
-          if (profile) {
-            await supabase
-              .from('profiles')
-              .update({ balance: profile.balance + payment.amount })
-              .eq('id', payment.user_id);
-          }
-
-          // Update payment status to refunded
-          await supabase
-            .from('release_payments')
-            .update({ status: 'refunded' })
-            .eq('release_id', release.id)
-            .eq('status', 'paid');
-
-          // Notify user about refund
-          await supabase.from('notifications').insert({
-            user_id: payment.user_id,
-            type: 'success',
-            title: 'Dana Dikembalikan',
-            message: `Dana sebesar Rp ${Number(payment.amount).toLocaleString('id-ID')} untuk release "${release.title}" telah dikembalikan ke saldo Anda.`,
-            metadata: { release_id: release.id, amount: payment.amount },
-          });
-        }
-      }
-
-      // Delete payment records
-      await supabase.from('release_payments').delete().eq('release_id', release.id);
-
-      // Delete tracks
-      const { error: tracksError } = await supabase.from('tracks').delete().eq('release_id', release.id);
-      if (tracksError) throw tracksError;
-
-      // Delete release
-      const { error: releaseError } = await supabase.from('releases').delete().eq('id', release.id);
-      if (releaseError) throw releaseError;
+      const { error } = await supabase.schema('soundpub').rpc('delete_release_with_refund', { p_release_id: release.id });
+      if (error) throw error;
 
       toast.success(isPaid ? 'Release dihapus dan dana dikembalikan' : 'Release berhasil dihapus');
       onSuccess();

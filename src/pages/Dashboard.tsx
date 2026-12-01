@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { PrivateCover } from '@/components/releases/PrivateCover';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '@/hooks/useAuth';
 import { supabase } from '@/integrations/supabase/client';
@@ -605,7 +606,7 @@ export default function Dashboard() {
                   >
                     <div className="h-12 w-12 rounded-md bg-muted flex items-center justify-center shrink-0 overflow-hidden">
                       {release.cover_url ? (
-                        <img
+                        <PrivateCover
                           src={release.cover_url}
                           alt={release.title}
                           className="h-full w-full object-cover"

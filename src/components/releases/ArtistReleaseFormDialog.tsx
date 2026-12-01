@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
+import { PrivateCover } from './PrivateCover';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '@/hooks/useAuth';
 import { supabase } from '@/integrations/supabase/client';
@@ -659,7 +660,7 @@ export function ArtistReleaseFormDialog({
                       className="w-32 h-32 rounded-lg border-2 border-dashed border-border hover:border-primary/50 cursor-pointer flex items-center justify-center overflow-hidden transition-colors bg-muted/30"
                     >
                       {coverPreview ? (
-                        <img
+                        <PrivateCover
                           src={coverPreview}
                           alt="Cover preview"
                           className="w-full h-full object-cover"

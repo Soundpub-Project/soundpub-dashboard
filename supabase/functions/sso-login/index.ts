@@ -17,7 +17,7 @@ const corsHeaders = {
     "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
 };
 
-function base64urlDecode(str: string): Uint8Array {
+function base64urlDecode(str: string) {
   str = str.replace(/-/g, "+").replace(/_/g, "/");
   while (str.length % 4) str += "=";
   const binary = atob(str);
@@ -84,8 +84,15 @@ async function verifyJwt(
   }
 
   const now = Math.floor(Date.now() / 1000);
-  if (typeof payload.exp === "number" && payload.exp < now) {
+  if (!Number.isSafeInteger(payload.exp) || (payload.exp as number) <= now) {
     throw new Error("Token expired");
+  }
+  if (!Number.isSafeInteger(payload.iat) || (payload.iat as number) > now + 60) {
+    throw new Error("Invalid token issued-at time");
+  }
+  if (payload.nbf !== undefined &&
+      (!Number.isSafeInteger(payload.nbf) || (payload.nbf as number) > now + 30)) {
+    throw new Error("Token not yet valid");
   }
 
   return payload;
@@ -143,7 +150,7 @@ function resolveSsoClientId(configuredClientId: string | undefined, realm: strin
 }
 
 async function waitForProfile(
-  supabaseAdmin: ReturnType<typeof createClient>,
+  supabaseAdmin: ReturnType<typeof createSoundpubClient>,
   userId: string,
   maxRetries = 10,
   delayMs = 300
@@ -161,7 +168,7 @@ async function waitForProfile(
 }
 
 async function syncProfile(
-  supabaseAdmin: ReturnType<typeof createClient>,
+  supabaseAdmin: ReturnType<typeof createSoundpubClient>,
   userId: string,
   updates: Record<string, unknown>
 ): Promise<void> {
@@ -189,7 +196,7 @@ async function syncProfile(
 }
 
 async function ensureArtistRole(
-  supabaseAdmin: ReturnType<typeof createClient>,
+  supabaseAdmin: ReturnType<typeof createSoundpubClient>,
   userId: string
 ): Promise<void> {
   const { data: currentRole } = await supabaseAdmin
@@ -207,7 +214,7 @@ async function ensureArtistRole(
 }
 
 async function ensureArtistEntry(
-  supabaseAdmin: ReturnType<typeof createClient>,
+  supabaseAdmin: ReturnType<typeof createSoundpubClient>,
   labelId: string,
   name: string
 ): Promise<void> {
@@ -229,12 +236,12 @@ async function ensureArtistEntry(
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-function isUuid(value: string | null | undefined): value is string {
+function isUuid(value: unknown): value is string {
   return typeof value === "string" && UUID_REGEX.test(value);
 }
 
 async function resolveIccnMediaLabelId(
-  supabaseAdmin: ReturnType<typeof createClient>,
+  supabaseAdmin: ReturnType<typeof createSoundpubClient>,
   configuredLabelId: string | null
 ): Promise<string> {
   if (isUuid(configuredLabelId)) {
@@ -320,9 +327,21 @@ Deno.serve(async (req) => {
     const payload = await verifyJwt(accessToken, realmUrl);
 
     // Validate azp (authorized party) matches our client ID
-    if (payload.azp && payload.azp !== clientId) {
+    if (payload.azp !== clientId) {
       return new Response(
         JSON.stringify({ error: `Invalid azp: ${payload.azp}` }),
+        { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
+    const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+    // Keycloak commonly issues access tokens with aud=account even for this client.
+    // A configured resource audience takes precedence; azp always identifies our client.
+    const expectedAudience = Deno.env.get("SSO_EXPECTED_AUDIENCE")?.trim();
+    if (audiences.some((aud) => typeof aud !== "string") ||
+        (expectedAudience ? !audiences.includes(expectedAudience) :
+          !audiences.some((aud) => aud === clientId || aud === "account"))) {
+      return new Response(
+        JSON.stringify({ error: "Invalid audience" }),
         { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }
@@ -336,7 +355,19 @@ Deno.serve(async (req) => {
       );
     }
 
-    const email = payload.email as string;
+    const email = payload.email;
+    const ssoSubject = payload.sub;
+    if (typeof email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+        typeof ssoSubject !== "string" || !ssoSubject.trim()) {
+      return new Response(JSON.stringify({ error: "Valid SSO identity required" }),
+        { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
+    if (payload.email_verified !== true) {
+      return new Response(
+        JSON.stringify({ error: "Verified email required" }),
+        { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
     const fullnameFromSso = (payload.fullname as string) || null;
     const name =
       fullnameFromSso ||
@@ -347,7 +378,7 @@ Deno.serve(async (req) => {
     const phoneFromSso = (payload.phone as string) || null;
     const cityFromSso = (payload.city as string) || null;
     const provinceFromSso = (payload.province as string) || null;
-    const ssoUserId = (payload.sub as string) || null;
+    const ssoUserId = ssoSubject;
     const ssoUserType = (payload.type as string) || null;
 
     if (!email) {
@@ -374,18 +405,38 @@ Deno.serve(async (req) => {
 
     const iccnMediaLabelId = await resolveIccnMediaLabelId(
       supabaseAdmin,
-      Deno.env.get("ICCN_MEDIA_LABEL_ID")
+      Deno.env.get("ICCN_MEDIA_LABEL_ID") ?? null
     );
 
     const { data: existingProfile } = await supabaseAdmin
       .from("profiles")
-      .select("id, sso_provider, parent_label_id, avatar_url, phone, city, province, sso_user_id, sso_user_type, artist_profile_completed")
+      .select("id, email, sso_provider, parent_label_id, avatar_url, phone, city, province, sso_user_id, sso_user_type, artist_profile_completed, status")
       .eq("email", email)
       .maybeSingle();
 
     let userId: string;
 
     if (existingProfile) {
+      const privilegedRoles = ["admin", "superadmin"];
+      const { data: currentRole } = await supabaseAdmin
+        .from("user_roles").select("role").eq("user_id", existingProfile.id).maybeSingle();
+      if (privilegedRoles.includes(String(currentRole?.role || "").toLowerCase()) ||
+          String(existingProfile.status || "").toLowerCase() !== "active") {
+        return new Response(JSON.stringify({ error: "Account cannot be linked automatically" }),
+          { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
+      if (existingProfile.sso_provider && existingProfile.sso_provider !== "iccn") {
+        return new Response(JSON.stringify({ error: "Account uses another identity provider" }),
+          { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
+      if (existingProfile.sso_user_id && existingProfile.sso_user_id !== ssoUserId) {
+        return new Response(JSON.stringify({ error: "SSO identity mismatch" }),
+          { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
+      if (String(existingProfile.email).toLowerCase() !== email.toLowerCase()) {
+        return new Response(JSON.stringify({ error: "Account email mismatch" }),
+          { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
       userId = existingProfile.id;
 
       // Only update fields that are NOT already set â€” never overwrite existing data

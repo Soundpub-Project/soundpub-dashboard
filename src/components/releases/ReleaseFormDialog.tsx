@@ -1,4 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
+import { stablePrivateMediaRef } from '@/lib/privateMedia';
+import { PrivateCover } from './PrivateCover';
 import { useAuth } from '@/hooks/useAuth';
 import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
@@ -550,21 +552,7 @@ export function ReleaseFormDialog({
 
       console.log('Cover upload successful:', data.path);
 
-      // For private bucket (release-covers), create a signed URL with long expiry
-      const { data: signedUrlData, error: signedUrlError } = await supabase.storage
-        .from(bucket)
-        .createSignedUrl(data.path, 60 * 60 * 24 * 365); // 1 year expiry
-
-      if (signedUrlError) {
-        console.error('Error creating signed URL:', signedUrlError);
-        // Fallback to public URL format
-        const { data: urlData } = supabase.storage
-          .from(bucket)
-          .getPublicUrl(data.path);
-        return urlData.publicUrl;
-      }
-
-      return signedUrlData.signedUrl;
+      return stablePrivateMediaRef(data.path, bucket);
     } catch (error: any) {
       console.error('Error uploading cover:', error);
       toast.error(error.message || 'Gagal mengupload cover');
@@ -1019,7 +1007,7 @@ export function ReleaseFormDialog({
                       onClick={() => fileInputRef.current?.click()}
                     >
                       {coverPreview ? (
-                        <img
+                        <PrivateCover
                           src={coverPreview}
                           alt="Cover preview"
                           className="w-full h-full object-cover"

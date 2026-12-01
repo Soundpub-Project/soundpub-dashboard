@@ -2,6 +2,7 @@
 // No external deps. Encodes output as 16-bit PCM WAV.
 
 import { supabase } from '@/integrations/supabase/client';
+import { resolvePrivateMedia } from '@/lib/privateMedia';
 
 /**
  * Convert any track-audio storage URL (public or signed/expired) into a
@@ -9,19 +10,7 @@ import { supabase } from '@/integrations/supabase/client';
  * point at the private `track-audio` bucket (e.g. blob:/data: URLs).
  */
 export async function resolveTrackAudioUrl(url: string): Promise<string> {
-  if (!url) return url;
-  const match = url.match(
-    /\/storage\/v1\/object\/(?:public|sign)\/track-audio\/([^?#]+)/,
-  );
-  if (!match) return url;
-  const path = decodeURIComponent(match[1]);
-  const { data, error } = await supabase.storage
-    .from('track-audio')
-    .createSignedUrl(path, 60 * 60);
-  if (error || !data?.signedUrl) {
-    throw new Error('Gagal mengakses file audio');
-  }
-  return data.signedUrl;
+  return resolvePrivateMedia(url, 'track-audio');
 }
 
 export async function decodeAudioFromUrl(url: string): Promise<AudioBuffer> {

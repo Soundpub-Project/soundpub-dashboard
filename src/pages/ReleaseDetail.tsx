@@ -1,4 +1,6 @@
 import { useEffect, useState, useRef } from 'react';
+import { PrivateCover } from '@/components/releases/PrivateCover';
+import { resolvePrivateMedia } from '@/lib/privateMedia';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/hooks/useAuth';
 import { supabase } from '@/integrations/supabase/client';
@@ -310,10 +312,14 @@ export default function ReleaseDetail() {
     const track = tracksWithAudio[index];
     if (!track?.audio_url || !audioRef.current) return;
 
-    audioRef.current.src = track.audio_url;
-    audioRef.current.play();
+    const audio = audioRef.current;
+    resolvePrivateMedia(track.audio_url, 'track-audio').then(async url => {
+      if (!audio) return;
+      audio.src = url;
+      try { await audio.play(); setIsPlaying(true); }
+      catch (error) { console.error('Error playing track:', error); setIsPlaying(false); }
+    }).catch(error => { console.error('Error resolving audio:', error); setIsPlaying(false); });
     setCurrentTrackIndex(index);
-    setIsPlaying(true);
   };
 
   const togglePlayPause = () => {
@@ -347,7 +353,7 @@ export default function ReleaseDetail() {
   const downloadAudio = async (track: Track, url: string, suffix = '') => {
     try {
       setDownloadingTrackId(track.id);
-      const response = await fetch(url);
+      const response = await fetch(await resolvePrivateMedia(url, 'track-audio'));
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
       const blob = await response.blob();
@@ -413,7 +419,7 @@ export default function ReleaseDetail() {
 
       if (release.cover_url) {
         try {
-          const coverResponse = await fetch(release.cover_url);
+          const coverResponse = await fetch(await resolvePrivateMedia(release.cover_url, 'release-covers'));
           if (!coverResponse.ok) throw new Error(`HTTP ${coverResponse.status}`);
           const coverBlob = await coverResponse.blob();
           const coverExtension = getFileExtension(release.cover_url, coverBlob.type, 'jpg');
@@ -428,7 +434,7 @@ export default function ReleaseDetail() {
         if (!track.audio_url) return;
 
         try {
-          const audioResponse = await fetch(track.audio_url);
+          const audioResponse = await fetch(await resolvePrivateMedia(track.audio_url, 'track-audio'));
           if (!audioResponse.ok) throw new Error(`HTTP ${audioResponse.status}`);
           const audioBlob = await audioResponse.blob();
           const audioExtension = getFileExtension(track.audio_url, audioBlob.type, 'mp3');
@@ -626,7 +632,7 @@ export default function ReleaseDetail() {
             <CardContent className="p-6">
               <div className="aspect-square rounded-lg bg-muted flex items-center justify-center overflow-hidden mb-6">
                 {release.cover_url ? (
-                  <img
+                  <PrivateCover
                     src={release.cover_url}
                     alt={release.title}
                     className="w-full h-full object-cover"

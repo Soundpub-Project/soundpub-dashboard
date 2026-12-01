@@ -1,4 +1,5 @@
 import { useEffect, useState, useMemo, useRef } from 'react';
+import { resolvePrivateMedia } from '@/lib/privateMedia';
 import { supabase } from '@/integrations/supabase/client';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -132,10 +133,9 @@ export default function Tracks() {
       return;
     }
 
-    audio.src = track.audio_url;
-    setActiveTrackId(track.id);
-
     try {
+      audio.src = await resolvePrivateMedia(track.audio_url, 'track-audio');
+      setActiveTrackId(track.id);
       await audio.play();
     } catch (error) {
       console.error('Error playing track:', error);

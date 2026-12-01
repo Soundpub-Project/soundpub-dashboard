@@ -19,6 +19,7 @@ import {
 import { AudioClipCutterDialog } from './AudioClipCutterDialog';
 import { buildTrackStoragePath } from '@/lib/storagePaths';
 import * as tus from 'tus-js-client';
+import { stablePrivateMediaRef } from '@/lib/privateMedia';
 
 interface MediaUploadSectionProps {
   trackIndex: number;
@@ -207,13 +208,7 @@ export function MediaUploadSection({
       return supabase.storage.from(bucket).getPublicUrl(fileName).data.publicUrl;
     }
 
-    const { data: signedUrlData, error: signedUrlError } = await supabase.storage
-      .from(bucket)
-      .createSignedUrl(fileName, 60 * 60 * 24 * 365);
-    if (signedUrlError) {
-      throw new Error('Audio sudah terupload, tetapi URL akses gagal dibuat. Coba upload ulang.');
-    }
-    return signedUrlData.signedUrl;
+    return stablePrivateMediaRef(fileName, bucket);
   };
   // Get audio duration from file
   const getAudioDuration = (file: File): Promise<number> => {

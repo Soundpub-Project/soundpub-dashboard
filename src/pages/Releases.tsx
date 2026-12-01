@@ -1,4 +1,5 @@
 import { useEffect, useState, useMemo } from 'react';
+import { PrivateCover } from '@/components/releases/PrivateCover';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/hooks/useAuth';
 import { supabase } from '@/integrations/supabase/client';
@@ -490,15 +491,9 @@ export default function Releases() {
     setBulkLoading(true);
     try {
       for (const id of selectedIds) {
-        await supabase.from('tracks').delete().eq('release_id', id);
+        const { error } = await supabase.schema('soundpub').rpc('delete_release_with_refund', { p_release_id: id });
+        if (error) throw error;
       }
-
-      const { error } = await supabase
-        .from('releases')
-        .delete()
-        .in('id', selectedIds);
-
-      if (error) throw error;
 
       toast.success(`${selectedIds.length} release berhasil dihapus`);
       fetchReleases();
@@ -768,7 +763,7 @@ export default function Releases() {
                         )}
                         <div className="h-14 w-14 shrink-0 rounded-lg bg-muted flex items-center justify-center overflow-hidden">
                           {release.cover_url ? (
-                            <img src={release.cover_url} alt={release.title} className="h-full w-full object-cover" />
+                            <PrivateCover src={release.cover_url} alt={release.title} className="h-full w-full object-cover" />
                           ) : (
                             <Disc3 className="h-6 w-6 text-muted-foreground" />
                           )}
@@ -855,7 +850,7 @@ export default function Releases() {
                           <TableCell>
                             <div className="h-10 w-10 rounded-md bg-muted flex items-center justify-center overflow-hidden">
                               {release.cover_url ? (
-                                <img
+                                <PrivateCover
                                   src={release.cover_url}
                                   alt={release.title}
                                   className="h-full w-full object-cover"

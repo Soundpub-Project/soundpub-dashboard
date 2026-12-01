@@ -24,11 +24,6 @@ export default function VerifyEmail() {
         return
       }
 
-      await supabase
-        .from('profiles')
-        .update({ email_verified: true })
-        .eq('id', user.id)
-
       setIsSuccess(true)
       setIsVerifying(false)
       toast({
