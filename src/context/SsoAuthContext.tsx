@@ -24,6 +24,8 @@ interface SsoAuthContextType {
   ssoAuthenticated: boolean;
   ssoError: string | null;
   ssoChecking: boolean;
+  ssoLinkEmail: string | null;
+  cancelSsoLink: () => void;
   triggerSsoLogin: () => void;
   triggerSsoLogout: () => void;
 }
@@ -31,6 +33,25 @@ interface SsoAuthContextType {
 const SsoAuthContext = createContext<SsoAuthContextType | undefined>(undefined);
 const SSO_PROMPT_NONE_TRIED_KEY = 'Soundpub_iccn_prompt_none_tried';
 const SSO_EXCHANGE_KEY = 'Soundpub_iccn_exchange_key';
+const SSO_LINK_CONFIRMATION_KEY = 'Soundpub_iccn_link_confirmation';
+
+type IccnLinkConfirmation = { ticket: string; email: string; expiresAt: number };
+
+function isLinkConfirmation(value: unknown): value is IccnLinkConfirmation {
+  if (!value || typeof value !== 'object') return false;
+  const confirmation = value as Partial<IccnLinkConfirmation>;
+  return typeof confirmation.ticket === 'string' && typeof confirmation.email === 'string' &&
+    typeof confirmation.expiresAt === 'number' && confirmation.expiresAt > Date.now();
+}
+
+function readPendingLink(): IccnLinkConfirmation | null {
+  try {
+    const stored = JSON.parse(sessionStorage.getItem(SSO_LINK_CONFIRMATION_KEY) || 'null');
+    return isLinkConfirmation(stored) ? stored : null;
+  } catch {
+    return null;
+  }
+}
 
 async function requestIccnExchange(body: Record<string, string | undefined | null>, sessionToken?: string) {
   const response = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/sso-login`, {
@@ -42,6 +63,9 @@ async function requestIccnExchange(body: Record<string, string | undefined | nul
     body: JSON.stringify(body),
   });
   const data = await response.json();
+  if (response.status === 409 && data.code === 'confirmation_required' && isLinkConfirmation(data.confirmation)) {
+    return data;
+  }
   if (!response.ok) {
     const detail = data.details ? ` (${JSON.stringify(data.details)})` : '';
     throw new Error(`${data.error || 'SSO login failed'}${detail}`);
@@ -54,23 +78,77 @@ export function SsoAuthProvider({ children }: { children: ReactNode }) {
   const [ssoAuthenticated, setSsoAuthenticated] = useState(false);
   const [ssoError, setSsoError] = useState<string | null>(null);
   const [ssoChecking, setSsoChecking] = useState(false);
+  const [pendingLink, setPendingLink] = useState(readPendingLink);
   const exchangedRef = useRef(false);
+  const confirmingTicketRef = useRef<string | null>(null);
   const navigate = useNavigate();
   const location = useLocation();
   const queryClient = useQueryClient();
-  const { refreshProfile } = useAuth();
+  const { refreshProfile, session } = useAuth();
   const refreshProfileRef = useRef(refreshProfile);
   useEffect(() => { refreshProfileRef.current = refreshProfile; }, [refreshProfile]);
+
+  const cancelSsoLink = useCallback(() => {
+    sessionStorage.removeItem(SSO_LINK_CONFIRMATION_KEY);
+    setPendingLink(null);
+    setSsoError(null);
+  }, []);
+
+  useEffect(() => {
+    if (!pendingLink) return;
+    if (!session) {
+      const expiry = window.setTimeout(() => {
+        cancelSsoLink();
+        setSsoError('Konfirmasi sudah kedaluwarsa. Mulai lagi dari Login dengan SSO ICCN.');
+      }, pendingLink.expiresAt - Date.now());
+      return () => window.clearTimeout(expiry);
+    }
+    if (isSessionExpired() || confirmingTicketRef.current === pendingLink.ticket) return;
+
+    confirmingTicketRef.current = pendingLink.ticket;
+    const confirm = async () => {
+      setSsoLoading(true);
+      setSsoError(null);
+      try {
+        if (session.user.email?.toLowerCase() !== pendingLink.email.toLowerCase()) {
+          await supabase.auth.signOut({ scope: 'local' });
+          confirmingTicketRef.current = null;
+          setSsoError('Akun yang dipilih berbeda. Masuk dengan email yang sama dengan akun ICCN.');
+          return;
+        }
+        const result = await requestIccnExchange({
+          intent: 'confirm_link',
+          link_ticket: pendingLink.ticket,
+        }, session.access_token);
+        if (result.linked !== true) throw new Error('Penautan ICCN belum terkonfirmasi.');
+        await refreshProfileRef.current();
+        toast.success('SSO ICCN berhasil ditautkan ke akun SoundPub Anda.');
+        cancelSsoLink();
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : 'Penautan ICCN gagal.');
+        cancelSsoLink();
+      } finally {
+        setSsoLoading(false);
+      }
+    };
+    void confirm();
+  }, [cancelSsoLink, pendingLink, session]);
 
   const exchangeToken = useCallback(async (payload: { keycloakToken?: string; keycloakIdToken?: string; code?: string; redirectUri?: string; codeVerifier?: string | null }) => {
     try {
       const data = await requestIccnExchange({
+        intent: payload.code ? 'login' : undefined,
         keycloak_token: payload.keycloakToken,
         keycloak_id_token: payload.keycloakIdToken,
         code: payload.code,
         redirect_uri: payload.redirectUri,
         code_verifier: payload.codeVerifier,
       });
+      if (isLinkConfirmation(data.confirmation)) {
+        sessionStorage.setItem(SSO_LINK_CONFIRMATION_KEY, JSON.stringify(data.confirmation));
+        setPendingLink(data.confirmation);
+        return false;
+      }
 
       const { error } = await supabase.auth.setSession({
         access_token: data.access_token,
@@ -114,7 +192,7 @@ export function SsoAuthProvider({ children }: { children: ReactNode }) {
       const { data: existingSession } = await supabase.auth.getSession();
       if (cancelled) return;
 
-      if (!isCallback && existingSession.session) {
+      if (!isCallback && (existingSession.session || readPendingLink())) {
         // Already logged in via Supabase — skip silent check to avoid duplicate exchange.
         return;
       }
@@ -269,6 +347,7 @@ export function SsoAuthProvider({ children }: { children: ReactNode }) {
 
   const triggerSsoLogin = useCallback(async () => {
     clearSessionLimit();
+    cancelSsoLink();
     setSsoLoading(true);
     setSsoError(null);
     try {
@@ -280,15 +359,16 @@ export function SsoAuthProvider({ children }: { children: ReactNode }) {
       setSsoError('Gagal terhubung ke SSO ICCN. Silakan coba lagi.');
       setSsoLoading(false);
     }
-  }, []);
+  }, [cancelSsoLink]);
 
   const triggerSsoLogout = useCallback(async () => {
+    cancelSsoLink();
     await supabase.auth.signOut();
     // Bersihkan semua cache data dari React Query sebelum mengalihkan user
     queryClient.clear();
     clearSsoActive();
     keycloakLogout();
-  }, [queryClient]);
+  }, [cancelSsoLink, queryClient]);
 
   return (
     <SsoAuthContext.Provider
@@ -297,6 +377,8 @@ export function SsoAuthProvider({ children }: { children: ReactNode }) {
         ssoAuthenticated,
         ssoError,
         ssoChecking,
+        ssoLinkEmail: pendingLink?.email ?? null,
+        cancelSsoLink,
         triggerSsoLogin,
         triggerSsoLogout,
       }}
@@ -311,6 +393,8 @@ const defaultSsoAuth: SsoAuthContextType = {
   ssoAuthenticated: false,
   ssoError: null,
   ssoChecking: false,
+  ssoLinkEmail: null,
+  cancelSsoLink: () => {},
   triggerSsoLogin: () => { console.warn('SSO: triggerSsoLogin called outside SsoAuthProvider'); },
   triggerSsoLogout: () => { console.warn('SSO: triggerSsoLogout called outside SsoAuthProvider'); },
 };

@@ -36,7 +36,7 @@ export default function Auth() {
   const navigate = useNavigate();
   const location = useLocation();
   const { signIn, signUp, user, loading: authLoading } = useAuth();
-  const { ssoLoading, ssoError, ssoChecking, triggerSsoLogin } = useSsoAuth();
+  const { ssoLoading, ssoError, ssoChecking, ssoLinkEmail, cancelSsoLink, triggerSsoLogin } = useSsoAuth();
   const { toast } = useToast();
   const { resolvedTheme, setTheme } = useTheme();
   
@@ -59,10 +59,10 @@ export default function Auth() {
 
   useEffect(() => {
     // The callback may have already changed history while this route still renders.
-    if (!authLoading && user && !ssoLoading && !isSsoCallback() && window.location.pathname === location.pathname) {
+    if (!authLoading && user && !ssoLoading && !ssoLinkEmail && !isSsoCallback() && window.location.pathname === location.pathname) {
       navigate('/dashboard');
     }
-  }, [user, authLoading, ssoLoading, location.pathname, navigate]);
+  }, [user, authLoading, ssoLoading, ssoLinkEmail, location.pathname, navigate]);
 
   useEffect(() => {
     const fetchLogo = async () => {
@@ -95,9 +95,10 @@ export default function Auth() {
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrors({});
+    const email = ssoLinkEmail ?? loginData.email;
     
     try {
-      loginSchema.parse(loginData);
+      loginSchema.parse({ email, password: loginData.password });
     } catch (error) {
       if (error instanceof z.ZodError) {
         const fieldErrors: Record<string, string> = {};
@@ -112,7 +113,7 @@ export default function Auth() {
     }
 
     setIsLoading(true);
-    const { error } = await signIn(loginData.email, loginData.password);
+    const { error } = await signIn(email, loginData.password);
     setIsLoading(false);
 
     if (error) {
@@ -123,7 +124,7 @@ export default function Auth() {
           : error.message,
         variant: 'destructive',
       });
-    } else {
+    } else if (!ssoLinkEmail) {
       toast({
         title: 'Login Berhasil',
         description: 'Selamat datang kembali!',
@@ -174,10 +175,11 @@ export default function Auth() {
   const handleGoogleSignIn = async () => {
     setGoogleLoading(true);
     try {
-      const { data, error } = await supabase.auth.signInWithOAuth({
+      const { error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
         options: {
-          redirectTo: `${window.location.origin}/dashboard`,
+          redirectTo: `${window.location.origin}${ssoLinkEmail ? '/auth' : '/dashboard'}`,
+          ...(ssoLinkEmail ? { queryParams: { login_hint: ssoLinkEmail, prompt: 'select_account' } } : {}),
         },
       });
 
@@ -305,10 +307,23 @@ export default function Auth() {
               </Alert>
             )}
 
+            {ssoLinkEmail && (
+              <Alert>
+                <AlertDescription className="space-y-2">
+                  <p className="font-medium">Konfirmasi akun SoundPub</p>
+                  <p>Masuk dengan email dan password atau Google untuk menambahkan ICCN ke akun ini.</p>
+                  <Button type="button" variant="link" className="h-auto p-0"
+                    onClick={cancelSsoLink} disabled={isLoading || googleLoading || ssoLoading}>
+                    Batalkan penautan
+                  </Button>
+                </AlertDescription>
+              </Alert>
+            )}
+
             {ssoLoading && (
               <Alert>
                 <Loader2 className="h-4 w-4 animate-spin" />
-                <AlertDescription>Authenticating with SSO...</AlertDescription>
+                <AlertDescription>{ssoLinkEmail ? 'Menautkan ICCN ke akun SoundPub…' : 'Memverifikasi login ICCN…'}</AlertDescription>
               </Alert>
             )}
           </CardHeader>
@@ -316,7 +331,7 @@ export default function Auth() {
           <Tabs defaultValue="login" className="w-full">
             <TabsList className="grid grid-cols-2 gap-2 mx-auto" style={{ maxWidth: "280px" }}>
               <TabsTrigger value="login" className="flex-1">Login</TabsTrigger>
-              <TabsTrigger value="signup" className="flex-1">Daftar</TabsTrigger>
+              <TabsTrigger value="signup" className="flex-1" disabled={!!ssoLinkEmail}>Daftar</TabsTrigger>
             </TabsList>
 
             <CardContent className="mt-6">
@@ -328,7 +343,8 @@ export default function Auth() {
                       id="login-email"
                       type="email"
                       placeholder="nama@example.com"
-                      value={loginData.email}
+                      value={ssoLinkEmail ?? loginData.email}
+                      readOnly={!!ssoLinkEmail}
                       onChange={(e) => setLoginData({ ...loginData, email: e.target.value })}
                       className={errors.email ? 'border-destructive' : ''}
                     />
@@ -372,14 +388,14 @@ export default function Auth() {
                     </Link>
                   </div>
 
-                  <Button type="submit" className="w-full gradient-primary" disabled={isLoading}>
+                  <Button type="submit" className="w-full gradient-primary" disabled={isLoading || googleLoading || ssoLoading}>
                     {isLoading ? (
                       <>
                         <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                         Memproses...
                       </>
                     ) : (
-                      'Login'
+                      ssoLinkEmail ? 'Konfirmasi dengan password' : 'Login'
                     )}
                   </Button>
 
@@ -397,7 +413,7 @@ export default function Auth() {
                     variant="outline"
                     className="w-full"
                     onClick={handleGoogleSignIn}
-                    disabled={googleLoading}
+                    disabled={googleLoading || isLoading || ssoLoading}
                   >
                     {googleLoading ? (
                       <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -409,7 +425,7 @@ export default function Auth() {
                         <path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#EA4335"/>
                       </svg>
                     )}
-                    Login dengan Google
+                    {ssoLinkEmail ? 'Konfirmasi dengan Google' : 'Login dengan Google'}
                   </Button>
 
                   <Button
@@ -417,7 +433,7 @@ export default function Auth() {
                     variant="outline"
                     className="w-full"
                     onClick={handleSsoLogin}
-                    disabled={ssoLoading}
+                    disabled={ssoLoading || !!ssoLinkEmail}
                   >
                     {ssoLoading ? (
                       <Loader2 className="mr-2 h-4 w-4 animate-spin" />

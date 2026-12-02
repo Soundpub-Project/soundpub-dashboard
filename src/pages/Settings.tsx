@@ -499,7 +499,8 @@ export default function Settings() {
                 <CardDescription>Informasi akun Anda</CardDescription>
               </CardHeader>
               <CardContent className="space-y-4">
-                {isGoogleUser && role && !isAdmin && profile?.status === 'active' && (
+                {role && !isAdmin && profile?.status === 'active' &&
+                  (profile.sso_provider === null || isGoogleUser) && (
                   <div className="space-y-2 rounded-lg bg-muted/30 p-3">
                     <p className="font-medium">Login SSO ICCN</p>
                     {profile.sso_user_id ? (

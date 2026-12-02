@@ -105,8 +105,55 @@ class SsoExchangeError extends Error {
   }
 }
 
-const OTHER_PROVIDER_ERROR =
-  "Akun SoundPub sudah terdaftar dengan metode login lain. Jika memakai Google, masuk dengan Google, lalu buka Pengaturan dan pilih Hubungkan ICCN.";
+const LINK_REQUIRED_MESSAGE =
+  "Buka halaman login SoundPub dan konfirmasi akun dengan Google atau email dan password untuk menautkan ICCN.";
+const LINK_EXPIRED_MESSAGE = "Konfirmasi sudah kedaluwarsa. Mulai lagi dari Login dengan SSO ICCN.";
+const LINK_TICKET_TTL = 10 * 60 * 1000;
+const utf8 = new TextEncoder();
+
+type IccnLinkTicket = { accountId: string; email: string; subject: string; expiresAt: number };
+
+function base64urlEncode(bytes: Uint8Array): string {
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function deriveLinkTicketKey(secret: string, realmUrl: string, clientId: string): Promise<CryptoKey> {
+  const rootKey = await crypto.subtle.importKey("raw", utf8.encode(secret), "HKDF", false, ["deriveKey"]);
+  return await crypto.subtle.deriveKey({
+    name: "HKDF",
+    hash: "SHA-256",
+    salt: utf8.encode("soundpub"),
+    info: utf8.encode(JSON.stringify(["iccn-account-link-v1", realmUrl, clientId])),
+  }, rootKey, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+
+async function createLinkTicket(key: CryptoKey, claims: IccnLinkTicket): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, utf8.encode(JSON.stringify(claims)));
+  return `${base64urlEncode(iv)}.${base64urlEncode(new Uint8Array(ciphertext))}`;
+}
+
+async function readLinkTicket(key: CryptoKey, proof: unknown): Promise<IccnLinkTicket> {
+  if (typeof proof !== "string" || proof.length > 4096 || !/^[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/.test(proof)) {
+    throw new SsoExchangeError(LINK_EXPIRED_MESSAGE, 400);
+  }
+  try {
+    const [iv, ciphertext] = proof.split(".").map(base64urlDecode);
+    const decoded = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ciphertext);
+    const claims: IccnLinkTicket = JSON.parse(new TextDecoder().decode(decoded));
+    if (!claims.accountId || !claims.email || !claims.subject ||
+        !Number.isSafeInteger(claims.expiresAt) || claims.expiresAt <= Date.now()) {
+      throw new Error("Expired link ticket");
+    }
+    return claims;
+  } catch {
+    throw new SsoExchangeError(LINK_EXPIRED_MESSAGE, 410);
+  }
+}
+
+function reply(body: Record<string, unknown>, status = 200): Response {
+  return Response.json(body, { status, headers: { ...corsHeaders, "Cache-Control": "no-store" } });
+}
 
 function sameEmail(first: string | null | undefined, second: string): boolean {
   return first?.toLowerCase() === second.toLowerCase();
@@ -159,6 +206,44 @@ async function claimIccnSubject(
   if (!data) {
     throw new SsoExchangeError("Data akun berubah saat penautan. Mulai penautan lagi.", 409);
   }
+}
+
+async function confirmIccnLink(
+  supabaseAdmin: ReturnType<typeof createSoundpubClient>,
+  request: Request,
+  email: string,
+  subject: string,
+  expectedAccountId?: string,
+): Promise<Response> {
+  const sessionToken = request.headers.get("Authorization")?.match(/^Bearer (\S+)$/i)?.[1];
+  if (!sessionToken) {
+    throw new SsoExchangeError("Masuk dengan Google atau email dan password untuk mengonfirmasi akun.", 401);
+  }
+  const { data: { user }, error } = await supabaseAdmin.auth.getUser(sessionToken);
+  if (error || !user?.email_confirmed_at) {
+    throw new SsoExchangeError("Masuk dengan akun SoundPub yang emailnya sudah terverifikasi.", 401);
+  }
+  // Auth has verified this exact token. Require a primary login session.
+  const { amr } = decodeJwtPayload(sessionToken);
+  if (!Array.isArray(amr) || !amr.some((entry) => entry?.method === "oauth" || entry?.method === "password")) {
+    throw new SsoExchangeError("Masuk dengan Google atau email dan password untuk mengonfirmasi akun.", 403);
+  }
+  if ((expectedAccountId && user.id !== expectedAccountId) || !sameEmail(user.email, email)) {
+    throw new SsoExchangeError("Akun yang dipilih berbeda. Masuk dengan akun SoundPub yang emailnya sama dengan ICCN.", 403);
+  }
+  const { data: profile, error: profileError } = await supabaseAdmin.from("profiles")
+    .select("id, email, status, sso_provider, sso_user_id").eq("id", user.id).maybeSingle();
+  if (profileError) {
+    console.error("ICCN profile lookup failed", { code: profileError.code });
+    throw new SsoExchangeError("Akun SoundPub gagal diperiksa. Coba lagi nanti.", 500);
+  }
+  if (!profile || !sameEmail(profile.email, email) ||
+      (profile.sso_provider !== null && profile.sso_provider !== "google")) {
+    throw new SsoExchangeError("Akun SoundPub ini tidak dapat ditautkan ke ICCN.", 403);
+  }
+  await requireActiveNonprivilegedProfile(supabaseAdmin, profile);
+  await claimIccnSubject(supabaseAdmin, profile, subject);
+  return reply({ linked: true });
 }
 
 function hasAudience(payload: Record<string, unknown>, allowed: string[]): boolean {
@@ -406,14 +491,17 @@ Deno.serve(async (req) => {
   }
 
   try {
-    const { keycloak_token, keycloak_id_token, code, redirect_uri, code_verifier, intent } = await req.json();
+    const { keycloak_token, keycloak_id_token, code, redirect_uri, code_verifier, intent, link_ticket } = await req.json();
     const linking = intent === "link";
+    const confirming = intent === "confirm_link";
+    const canConfirm = intent === "login" && !keycloak_token && typeof code === "string" && !!code &&
+      typeof code_verifier === "string" && /^[A-Za-z0-9._~-]{43,128}$/.test(code_verifier);
     if (linking && (keycloak_token || typeof code !== "string" || !code ||
         typeof code_verifier !== "string" || !/^[A-Za-z0-9._~-]{43,128}$/.test(code_verifier) ||
         typeof redirect_uri !== "string" || !redirect_uri)) {
       throw new SsoExchangeError("Mulai penautan ICCN dari Pengaturan SoundPub.", 400);
     }
-    if (!keycloak_token && !code) {
+    if (!confirming && !keycloak_token && !code) {
       return new Response(
         JSON.stringify({ error: "keycloak_token or code is required" }),
         { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
@@ -432,8 +520,21 @@ Deno.serve(async (req) => {
     } else {
       realmUrl = realmUrl.replace(/\/$/, "");
     }
-    console.log("SSO: using realmUrl:", realmUrl);
-    console.log("SSO: using clientId:", JSON.stringify(clientId), "len:", clientId.length);
+    const supabaseUrl = Deno.env.get("SUPABASE_URL");
+    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+    if (!supabaseUrl || !serviceRoleKey) {
+      console.error("Missing backend admin configuration secrets");
+      return reply({ error: "Backend admin configuration is missing" }, 500);
+    }
+    const supabaseAdmin = createSoundpubClient(supabaseUrl, serviceRoleKey, {
+      auth: { autoRefreshToken: false, persistSession: false },
+    });
+
+    if (confirming) {
+      const key = await deriveLinkTicketKey(serviceRoleKey, realmUrl, clientId);
+      const ticket = await readLinkTicket(key, link_ticket);
+      return await confirmIccnLink(supabaseAdmin, req, ticket.email, ticket.subject, ticket.accountId);
+    }
 
     const fromCodeExchange = !keycloak_token;
     const { accessToken, idToken } = fromCodeExchange
@@ -496,58 +597,21 @@ Deno.serve(async (req) => {
     const ssoUserId = ssoSubject;
     const ssoUserType = (payload.type as string) || null;
 
-    const supabaseUrl = Deno.env.get("SUPABASE_URL");
-    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-
-    if (!supabaseUrl || !serviceRoleKey) {
-      console.error("Missing backend admin configuration secrets");
-      return new Response(
-        JSON.stringify({ error: "Backend admin configuration is missing" }),
-        { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
-    }
-
-    const supabaseAdmin = createSoundpubClient(supabaseUrl, serviceRoleKey, {
-      auth: { autoRefreshToken: false, persistSession: false },
-    });
+    if (linking) return await confirmIccnLink(supabaseAdmin, req, email, ssoUserId);
 
     const profileFields =
       "id, email, sso_provider, parent_label_id, avatar_url, phone, city, province, sso_user_id, sso_user_type, status";
-    let accountId: string | undefined;
-    if (linking) {
-      const sessionToken = req.headers.get("Authorization")?.match(/^Bearer (\S+)$/i)?.[1];
-      if (!sessionToken) {
-        throw new SsoExchangeError("Masuk ke SoundPub dengan Google lalu ulangi penautan.", 401);
-      }
-
-      const { data: { user }, error } = await supabaseAdmin.auth.getUser(sessionToken);
-      if (error || !user?.email_confirmed_at) {
-        throw new SsoExchangeError("Masuk ke SoundPub dengan Google lalu ulangi penautan.", 401);
-      }
-      // Supabase Auth has verified this exact token. Require a primary login session.
-      const { amr } = decodeJwtPayload(sessionToken);
-      if (!Array.isArray(amr) || !amr.some((entry) => entry?.method === "oauth" || entry?.method === "password")) {
-        throw new SsoExchangeError("Masuk ke SoundPub dengan Google lalu ulangi penautan.", 403);
-      }
-      if (!sameEmail(user.email, email)) {
-        throw new SsoExchangeError("Email ICCN harus sama dengan email akun SoundPub yang sedang masuk.", 403);
-      }
-      accountId = user.id;
-    }
-
-    const profileQuery = supabaseAdmin.from("profiles").select(profileFields);
-    const { data: foundProfile, error: profileError } = await (accountId
-      ? profileQuery.eq("id", accountId)
-      : profileQuery.eq("sso_user_id", ssoUserId)).maybeSingle();
+    const { data: foundProfile, error: profileError } = await supabaseAdmin.from("profiles")
+      .select(profileFields).eq("sso_user_id", ssoUserId).maybeSingle();
     if (profileError) {
       console.error("ICCN profile lookup failed", { code: profileError.code });
       throw new SsoExchangeError("Akun SoundPub gagal diperiksa. Coba lagi nanti.", 500);
     }
 
     let existingProfile = foundProfile;
-    if (!linking && !existingProfile) {
+    if (!existingProfile) {
       const { data, error } = await supabaseAdmin
-        .from("profiles").select(profileFields).eq("email", email).maybeSingle();
+      .from("profiles").select(profileFields).eq("email", email.toLowerCase()).maybeSingle();
       if (error) {
         console.error("ICCN email lookup failed", { code: error.code });
         throw new SsoExchangeError("Akun SoundPub gagal diperiksa. Coba lagi nanti.", 500);
@@ -561,28 +625,30 @@ Deno.serve(async (req) => {
         throw new SsoExchangeError("Email ICCN berbeda dari email akun SoundPub.", 403);
       }
     }
-    if (linking) {
-      if (existingProfile?.sso_provider !== "google") {
-        throw new SsoExchangeError("Penautan ini tersedia untuk akun SoundPub yang memakai Google.", 403);
-      }
-      await claimIccnSubject(supabaseAdmin, existingProfile, ssoUserId);
-      return new Response(JSON.stringify({ linked: true }),
-        { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } });
-    }
-
     let userId: string;
 
-    if (existingProfile?.sso_provider && existingProfile.sso_provider !== "iccn") {
-      if (existingProfile.sso_provider !== "google" || !existingProfile.sso_user_id) {
-        throw new SsoExchangeError(OTHER_PROVIDER_ERROR, 403);
+    if (existingProfile && existingProfile.sso_provider !== "iccn") {
+      if (existingProfile.sso_provider !== null && existingProfile.sso_provider !== "google") {
+        throw new SsoExchangeError(LINK_REQUIRED_MESSAGE, 403);
       }
-      if (existingProfile.sso_user_id !== ssoUserId) {
+      if (existingProfile.sso_user_id && existingProfile.sso_user_id !== ssoUserId) {
         throw new SsoExchangeError("Akun SoundPub sudah tertaut ke identitas ICCN lain.", 403);
       }
       userId = existingProfile.id;
       const { data: { user }, error } = await supabaseAdmin.auth.admin.getUserById(userId);
       if (error || !user?.email_confirmed_at || !sameEmail(user.email, email)) {
         throw new SsoExchangeError("Email akun SoundPub dan ICCN gagal dicocokkan.", 403);
+      }
+      if (!existingProfile.sso_user_id) {
+        if (!canConfirm) throw new SsoExchangeError(LINK_REQUIRED_MESSAGE, 403);
+        const expiresAt = Date.now() + LINK_TICKET_TTL;
+        const key = await deriveLinkTicketKey(serviceRoleKey, realmUrl, clientId);
+        const ticket = await createLinkTicket(key, { accountId: userId, email, subject: ssoUserId, expiresAt });
+        return reply({
+          code: "confirmation_required",
+          error: LINK_REQUIRED_MESSAGE,
+          confirmation: { ticket, email, expiresAt },
+        }, 409);
       }
     } else {
       const iccnMediaLabelId = await resolveIccnMediaLabelId(
@@ -595,7 +661,6 @@ Deno.serve(async (req) => {
         await claimIccnSubject(supabaseAdmin, existingProfile, ssoUserId);
         // Only update fields that are NOT already set â€” never overwrite existing data
         const updates: Record<string, unknown> = {};
-        if (!existingProfile.sso_provider) updates.sso_provider = "iccn";
         if (!existingProfile.parent_label_id) updates.parent_label_id = iccnMediaLabelId;
         if (!existingProfile.avatar_url && avatarFromSso) updates.avatar_url = avatarFromSso;
         if (!existingProfile.phone && phoneFromSso) updates.phone = phoneFromSso;
@@ -605,9 +670,6 @@ Deno.serve(async (req) => {
 
         if (Object.keys(updates).length > 0) {
           // Preserve existing values â€” only fill in what's missing
-          updates.sso_provider = updates.sso_provider || existingProfile.sso_provider;
-          updates.parent_label_id = updates.parent_label_id || existingProfile.parent_label_id;
-
           await syncProfile(supabaseAdmin, userId, updates);
         }
 
@@ -710,9 +772,6 @@ Deno.serve(async (req) => {
     const message = error instanceof Error ? error.message : "Internal server error";
     const status = error instanceof SsoExchangeError ? error.status : getErrorStatus(message);
     if (!(error instanceof SsoExchangeError)) console.error("SSO login error:", error);
-    return new Response(
-      JSON.stringify({ error: message }),
-      { status, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-    );
+    return reply({ error: message }, status);
   }
 });
