@@ -7,6 +7,7 @@ import {
   initKeycloakAndLogin,
   initSsoPromptNone,
   getToken,
+  getIdToken,
   keycloakLogout,
   isSsoCallback,
   getSsoCallbackParams,
@@ -41,7 +42,7 @@ export function SsoAuthProvider({ children }: { children: ReactNode }) {
   const location = useLocation();
   const queryClient = useQueryClient();
 
-  const exchangeToken = useCallback(async (payload: { keycloakToken?: string; code?: string; redirectUri?: string; codeVerifier?: string | null }) => {
+  const exchangeToken = useCallback(async (payload: { keycloakToken?: string; keycloakIdToken?: string; code?: string; redirectUri?: string; codeVerifier?: string | null }) => {
     try {
       const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
       const functionUrl = `${supabaseUrl}/functions/v1/sso-login`;
@@ -52,6 +53,7 @@ export function SsoAuthProvider({ children }: { children: ReactNode }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...(payload.keycloakToken ? { keycloak_token: payload.keycloakToken } : {}),
+          ...(payload.keycloakIdToken ? { keycloak_id_token: payload.keycloakIdToken } : {}),
           ...(payload.code ? { code: payload.code } : {}),
           ...(payload.redirectUri ? { redirect_uri: payload.redirectUri } : {}),
           ...(payload.codeVerifier ? { code_verifier: payload.codeVerifier } : {}),
@@ -180,12 +182,12 @@ export function SsoAuthProvider({ children }: { children: ReactNode }) {
           const token = getToken();
           console.log('SSO: Keycloak authenticated, token exists:', !!token);
           if (token) {
-            const ok = await exchangeToken({ keycloakToken: token });
+            const ok = await exchangeToken({ keycloakToken: token, keycloakIdToken: getIdToken() });
             if (ok) {
               // Set up periodic token refresh; sync Supabase when Keycloak refreshes.
               setupTokenRefresh(async (newToken) => {
                 console.log('SSO: Re-exchanging refreshed Keycloak token...');
-                await exchangeToken({ keycloakToken: newToken });
+                await exchangeToken({ keycloakToken: newToken, keycloakIdToken: getIdToken() });
               });
               if (!cancelled) {
                 // After a successful callback exchange, send the user into the app.

@@ -52,6 +52,7 @@ async function verifyJwt(
   const header = JSON.parse(
     new TextDecoder().decode(base64urlDecode(parts[0]))
   );
+  if (header.alg !== "RS256") throw new Error("Invalid JWT algorithm");
   const kid = header.kid;
   if (!kid) throw new Error("No kid in JWT header");
 
@@ -104,6 +105,46 @@ class SsoExchangeError extends Error {
   }
 }
 
+function hasAudience(payload: Record<string, unknown>, allowed: string[]): boolean {
+  const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+  return audiences.every((aud) => typeof aud === "string") && audiences.some((aud) => allowed.includes(aud));
+}
+
+async function verifyIdentityToken(
+  idToken: string,
+  accessToken: string,
+  accessClaims: Record<string, unknown>,
+  realmUrl: string,
+  clientId: string,
+  fromCodeExchange: boolean,
+): Promise<Record<string, unknown>> {
+  const identity = await verifyJwt(idToken, realmUrl);
+  const hasMultipleAudiences = Array.isArray(identity.aud) && identity.aud.length > 1;
+  if (!hasAudience(identity, [clientId]) ||
+      (identity.azp !== undefined && identity.azp !== clientId) ||
+      (hasMultipleAudiences && identity.azp !== clientId)) {
+    throw new SsoExchangeError("Invalid audience", 401);
+  }
+
+  if (idToken === accessToken || (identity.typ !== undefined && identity.typ !== "ID") ||
+      typeof accessClaims.sub !== "string" || !accessClaims.sub.trim() || identity.sub !== accessClaims.sub ||
+      (typeof identity.sid === "string" && typeof accessClaims.sid === "string" && identity.sid !== accessClaims.sid)) {
+    throw new SsoExchangeError("Invalid ICCN token pair", 401);
+  }
+
+  if (identity.at_hash !== undefined) {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(accessToken));
+    const half = String.fromCharCode(...new Uint8Array(digest, 0, 16));
+    const expectedHash = btoa(half).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    if (identity.at_hash !== expectedHash) throw new SsoExchangeError("Invalid ICCN token pair", 401);
+  } else if (!fromCodeExchange &&
+      (typeof identity.sid !== "string" || !identity.sid || identity.sid !== accessClaims.sid)) {
+    throw new SsoExchangeError("Invalid ICCN token pair", 401);
+  }
+
+  return identity;
+}
+
 async function exchangeAuthorizationCode(
   realmUrl: string,
   clientId: string,
@@ -111,7 +152,7 @@ async function exchangeAuthorizationCode(
   redirectUri: string,
   codeVerifier?: string | null,
   clientSecret?: string | null
-): Promise<string> {
+): Promise<{ accessToken: string; idToken?: string }> {
   const body = new URLSearchParams({
     grant_type: "authorization_code",
     client_id: clientId,
@@ -146,7 +187,10 @@ async function exchangeAuthorizationCode(
     throw new SsoExchangeError("Login ICCN sedang tidak tersedia. Coba lagi nanti.", 502);
   }
 
-  return tokenData.access_token;
+  return {
+    accessToken: tokenData.access_token,
+    idToken: typeof tokenData.id_token === "string" ? tokenData.id_token : undefined,
+  };
 }
 
 function resolveSsoClientId(configuredClientId: string | undefined, realm: string): string {
@@ -306,7 +350,7 @@ Deno.serve(async (req) => {
   }
 
   try {
-    const { keycloak_token, code, redirect_uri, code_verifier } = await req.json();
+    const { keycloak_token, keycloak_id_token, code, redirect_uri, code_verifier } = await req.json();
     if (!keycloak_token && !code) {
       return new Response(
         JSON.stringify({ error: "keycloak_token or code is required" }),
@@ -329,14 +373,10 @@ Deno.serve(async (req) => {
     console.log("SSO: using realmUrl:", realmUrl);
     console.log("SSO: using clientId:", JSON.stringify(clientId), "len:", clientId.length);
 
-    const accessToken = keycloak_token || await exchangeAuthorizationCode(
-      realmUrl,
-      clientId,
-      code,
-      redirect_uri,
-      code_verifier ?? null,
-      Deno.env.get("SSO_CLIENT_SECRET")
-    );
+    const fromCodeExchange = !keycloak_token;
+    const { accessToken, idToken } = fromCodeExchange
+      ? await exchangeAuthorizationCode(realmUrl, clientId, code, redirect_uri, code_verifier ?? null, Deno.env.get("SSO_CLIENT_SECRET"))
+      : { accessToken: keycloak_token, idToken: typeof keycloak_id_token === "string" ? keycloak_id_token : undefined };
 
     const payload = await verifyJwt(accessToken, realmUrl);
 
@@ -347,45 +387,44 @@ Deno.serve(async (req) => {
         { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }
-    const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
-    // Keycloak commonly issues access tokens with aud=account even for this client.
-    // A configured resource audience takes precedence; azp always identifies our client.
     const expectedAudience = Deno.env.get("SSO_EXPECTED_AUDIENCE")?.trim();
-    if (audiences.some((aud) => typeof aud !== "string") ||
-        (expectedAudience ? !audiences.includes(expectedAudience) :
-          !audiences.some((aud) => aud === clientId || aud === "account"))) {
-      return new Response(
-        JSON.stringify({ error: "Invalid audience" }),
-        { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
+    const hasAccessAudience = hasAudience(payload, expectedAudience ? [expectedAudience] : [clientId, "account"]);
+    if (expectedAudience && !hasAccessAudience) throw new SsoExchangeError("Invalid audience", 401);
+    const identity = idToken && (fromCodeExchange || !hasAccessAudience)
+      ? await verifyIdentityToken(idToken, accessToken, payload, realmUrl, clientId, fromCodeExchange)
+      : undefined;
+    if (!hasAccessAudience && !identity) {
+      console.warn("ICCN token audience could not be confirmed", { idTokenPresent: !!idToken });
+      throw new SsoExchangeError("Invalid audience", 401);
     }
 
     const resourceAccess = payload.resource_access as Record<string, { roles?: string[] }> | undefined;
     const clientRoles = resourceAccess?.[clientId]?.roles;
-    if (!clientRoles || clientRoles.length === 0) {
+    if (!Array.isArray(clientRoles) || !clientRoles.some((role) => typeof role === "string" && role.trim())) {
       return new Response(
         JSON.stringify({ error: "No access role for this application" }),
         { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }
 
-    const email = payload.email;
+    const email = identity?.email ?? payload.email;
+    const emailVerified = identity?.email_verified ?? (email === payload.email ? payload.email_verified : undefined);
     const ssoSubject = payload.sub;
     if (typeof email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
         typeof ssoSubject !== "string" || !ssoSubject.trim()) {
       return new Response(JSON.stringify({ error: "Valid SSO identity required" }),
         { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
-    if (payload.email_verified !== true) {
+    if (emailVerified !== true) {
       return new Response(
         JSON.stringify({ error: "Verified email required" }),
         { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }
-    const fullnameFromSso = (payload.fullname as string) || null;
+    const fullnameFromSso = (identity?.fullname as string) || (payload.fullname as string) || null;
     const name =
       fullnameFromSso ||
-      (payload.name as string) ||
+      (identity?.name as string) || (payload.name as string) ||
       (payload.preferred_username as string) ||
       email.split("@")[0];
     const avatarFromSso = (payload.avatar as string) || null;

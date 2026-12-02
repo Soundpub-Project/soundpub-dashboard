@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { supabase } from '@/integrations/supabase/client';
-import { initKeycloakSilent, initSsoPromptNone, getToken, isSsoCallback, getSsoCallbackParams, consumeStoredPkceState } from '@/lib/keycloak';
+import { initKeycloakSilent, initSsoPromptNone, getToken, getIdToken, isSsoCallback, getSsoCallbackParams, consumeStoredPkceState } from '@/lib/keycloak';
 import { Loader2 } from 'lucide-react';
 
 /**
@@ -70,6 +70,7 @@ export default function IccnIframeAuth() {
 
         if (authenticated) {
           const token = getToken();
+          const idToken = getIdToken();
           if (!token) throw new Error('Token SSO tidak tersedia');
 
           setStatus('Memverifikasi akun...');
@@ -77,7 +78,7 @@ export default function IccnIframeAuth() {
           const resp = await fetch(`${supabaseUrl}/functions/v1/sso-login`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ keycloak_token: token }),
+            body: JSON.stringify({ keycloak_token: token, ...(idToken ? { keycloak_id_token: idToken } : {}) }),
           });
           const data = await resp.json();
           if (!resp.ok) throw new Error(data.error || 'Gagal exchange token');
