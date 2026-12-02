@@ -53,6 +53,9 @@ Deno.serve(async (req) => {
       throw new Error('Only admins can update user roles')
     }
 
+    const { data: mfaReady, error: mfaError } = await supabaseClient.rpc('role_management_mfa_ready')
+    if (mfaError || mfaReady !== true) throw new Error('Verifikasi MFA di Pengaturan sebelum mengelola role')
+
     const body: UpdateRoleRequest = await req.json()
     const { user_id, new_role } = body
 
@@ -77,11 +80,13 @@ Deno.serve(async (req) => {
     )
 
     // Check target user's current role
-    const { data: targetRole } = await supabaseAdmin
+    const { data: targetRole, error: targetRoleError } = await supabaseAdmin
       .from('user_roles')
       .select('role')
       .eq('user_id', user_id)
       .single()
+
+    if (targetRoleError || !targetRole) throw new Error('Role pengguna tidak dapat diverifikasi')
 
     // Non-superadmin admins cannot change superadmin roles
     if (targetRole?.role === 'superadmin' && !isSuperadmin) {

@@ -58,6 +58,9 @@ Deno.serve(async (req) => {
       throw new Error('Only admins can delete users')
     }
 
+    const { data: mfaReady, error: mfaError } = await supabaseClient.rpc('role_management_mfa_ready')
+    if (mfaError || mfaReady !== true) throw new Error('Verifikasi MFA di Pengaturan sebelum mengelola pengguna')
+
     // Parse request body
     const body: DeleteUserRequest = await req.json()
     const { user_id } = body
@@ -84,11 +87,13 @@ Deno.serve(async (req) => {
     )
 
     // Check target user's role - cannot delete superadmin unless you're superadmin
-    const { data: targetRole } = await supabaseAdmin
+    const { data: targetRole, error: targetRoleError } = await supabaseAdmin
       .from('user_roles')
       .select('role')
       .eq('user_id', user_id)
       .single()
+
+    if (targetRoleError || !targetRole) throw new Error('Role pengguna tidak dapat diverifikasi')
 
     if (targetRole?.role === 'superadmin' && userRole?.role !== 'superadmin') {
       throw new Error('Only superadmins can delete superadmin accounts')
@@ -151,7 +156,7 @@ Deno.serve(async (req) => {
     )
   } catch (error: unknown) {
     console.error('Error deleting user:', error)
-    const SAFE_MESSAGES = ['Unauthorized', 'Only admins', 'Only superadmins', 'Missing required', 'Cannot delete your own']
+    const SAFE_MESSAGES = ['Unauthorized', 'Only admins', 'Only superadmins', 'Verifikasi MFA', 'Role pengguna tidak dapat diverifikasi', 'Missing required', 'Cannot delete your own']
     let safeMessage = 'Failed to delete user'
     let status = 500
     if (error instanceof Error && SAFE_MESSAGES.some(m => error.message.startsWith(m) || error.message.includes(m))) {

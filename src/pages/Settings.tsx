@@ -16,9 +16,10 @@ import { LabelLogoSettings } from '@/components/settings/LabelLogoSettings';
 import { IccnIntegrationSettings } from '@/components/settings/IccnIntegrationSettings';
 import { EmailNotificationSettings } from '@/components/settings/EmailNotificationSettings';
 import { AuthNoticeSettings } from '@/components/settings/AuthNoticeSettings';
+import { AdminMfaSettings } from '@/components/settings/AdminMfaSettings';
 
 export default function Settings() {
-  const { profile, user, role, isLabel, isWhitelabel, isSsoUser, refreshProfile } = useAuth();
+  const { profile, user, role, isAdmin, isLabel, isWhitelabel, isSsoUser, refreshProfile } = useAuth();
   const isGoogleUser = profile?.sso_provider === 'google';
   const isIccnUser = profile?.sso_provider === 'iccn';
   const hasPasswordSet = profile?.password_set === true;
@@ -198,6 +199,8 @@ export default function Settings() {
           <h1 className="text-2xl md:text-3xl font-bold">Settings</h1>
           <p className="text-muted-foreground">Kelola pengaturan akun Anda</p>
         </div>
+
+        {isAdmin && user && <AdminMfaSettings key={user.id} />}
 
         {/* Super Admin Settings Section */}
         {isSuperAdmin && (

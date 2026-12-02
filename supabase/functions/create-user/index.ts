@@ -146,6 +146,15 @@ Deno.serve(async (req) => {
       throw new Error('Only admins can create admin users')
     }
 
+    if (role === 'superadmin' && userRole?.role !== 'superadmin') {
+      throw new Error('Only superadmins can create superadmin users')
+    }
+
+    if (isAdmin) {
+      const { data: mfaReady, error: mfaError } = await supabaseClient.rpc('role_management_mfa_ready')
+      if (mfaError || mfaReady !== true) throw new Error('Verifikasi MFA di Pengaturan sebelum mengelola pengguna')
+    }
+
     // Create admin client for user creation
     const supabaseAdmin = createSoundpubClient(
       Deno.env.get('SUPABASE_URL') ?? '',
@@ -280,7 +289,7 @@ Deno.serve(async (req) => {
     )
   } catch (error: unknown) {
     console.error('Error creating user:', error)
-    const SAFE_MESSAGES = ['Unauthorized', 'Only admins', 'Labels can only', 'Labels and whitelabels can only', 'Failed to create user', 'User already registered', 'already been registered']
+    const SAFE_MESSAGES = ['Unauthorized', 'Only admins', 'Only superadmins', 'Verifikasi MFA', 'Labels can only', 'Labels and whitelabels can only', 'Failed to create user', 'User already registered', 'already been registered']
     let safeMessage = 'Failed to create user'
     if (error instanceof Error && SAFE_MESSAGES.some(m => error.message.startsWith(m) || error.message.includes(m))) {
       safeMessage = error.message
