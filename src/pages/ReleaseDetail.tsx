@@ -155,6 +155,7 @@ export default function ReleaseDetail() {
   const [isMuted, setIsMuted] = useState(false);
   const [downloadingTrackId, setDownloadingTrackId] = useState<string | null>(null);
   const [downloadingReleasePackage, setDownloadingReleasePackage] = useState(false);
+  const [downloadingCover, setDownloadingCover] = useState(false);
 
   const canManageReleases = isAdmin || isLabel || isWhitelabel;
   
@@ -371,6 +372,41 @@ export default function ReleaseDetail() {
       toast.error('Gagal mengunduh audio');
     } finally {
       setDownloadingTrackId(null);
+    }
+  };
+
+  const downloadOriginalCover = async () => {
+    if (!release?.cover_url) return;
+
+    try {
+      setDownloadingCover(true);
+      const originalUrl = await resolvePrivateMedia(release.cover_url, 'release-covers');
+      const response = await fetch(originalUrl);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+      const blob = await response.blob();
+      const extension = getFileExtension(release.cover_url, blob.type, 'jpg');
+      const originalBasename = (() => {
+        try {
+          return decodeURIComponent(new URL(release.cover_url).pathname.split('/').pop() || '');
+        } catch {
+          return '';
+        }
+      })();
+      const basename = originalBasename.replace(/\.[^.]+$/, '') || sanitizeDownloadName(release.title);
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = `${sanitizeDownloadName(basename)}.${extension}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(objectUrl);
+    } catch (error) {
+      console.error('Error downloading original cover:', error);
+      toast.error('Gagal mengunduh cover asli');
+    } finally {
+      setDownloadingCover(false);
     }
   };
 
@@ -603,7 +639,17 @@ export default function ReleaseDetail() {
             </div>
           </div>
           <div className="flex flex-wrap gap-2">
-                        {isSuperadmin && (
+            {isSuperadmin && release.cover_url && (
+              <Button variant="outline" onClick={downloadOriginalCover} disabled={downloadingCover}>
+                {downloadingCover ? (
+                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                ) : (
+                  <Download className="h-4 w-4 mr-2" />
+                )}
+                Unduh Cover Asli
+              </Button>
+            )}
+            {isSuperadmin && (
               <Button variant="outline" onClick={downloadReleasePackage} disabled={downloadingReleasePackage}>
                 {downloadingReleasePackage ? (
                   <Loader2 className="h-4 w-4 mr-2 animate-spin" />
@@ -612,7 +658,8 @@ export default function ReleaseDetail() {
                 )}
                 Download ZIP
               </Button>
-            )}            <Button variant="outline" onClick={() => setTimelineOpen(true)}>
+            )}
+            <Button variant="outline" onClick={() => setTimelineOpen(true)}>
               <History className="h-4 w-4 mr-2" />
               Timeline Progres
             </Button>

@@ -3,6 +3,7 @@ import { supabase } from '@/integrations/supabase/client';
 export type PrivateBucket = 'release-covers' | 'track-audio';
 const allowedHosts = new Set(['supabase.carubra.com', 'opkvvdgnhhopkkeaokzo.supabase.co']);
 const cache = new Map<string, { url: string; until: number }>();
+const pendingRequests = new Map<string, Promise<string>>();
 
 export function privateMediaPath(ref: string | null | undefined, bucket: PrivateBucket): string | null {
   if (!ref) return null;
@@ -22,16 +23,30 @@ export function stablePrivateMediaRef(path: string, bucket: PrivateBucket): stri
   return supabase.storage.from(bucket).getPublicUrl(path).data.publicUrl;
 }
 
-export async function resolvePrivateMedia(ref: string, bucket: PrivateBucket): Promise<string> {
+export async function resolvePrivateMedia(ref: string, bucket: PrivateBucket, thumbnailSize?: number): Promise<string> {
   const path = privateMediaPath(ref, bucket);
-  if (!path) return ref;
+  const transform = bucket === 'release-covers' && thumbnailSize
+    ? { width: thumbnailSize, height: thumbnailSize, resize: 'cover' as const, quality: 70 }
+    : undefined;
+  if (!path) {
+    if (transform) throw new Error('Thumbnail tidak tersedia');
+    return ref;
+  }
   const { data: { session } } = await supabase.auth.getSession();
   if (!session?.user.id) throw new Error('Sesi untuk membaca media tidak tersedia');
-  const key = `${session.user.id}/${bucket}/${path}`;
+  const key = JSON.stringify([session.user.id, bucket, path, transform ?? 'original']);
   const cached = cache.get(key);
   if (cached && cached.until > Date.now()) return cached.url;
-  const { data, error } = await supabase.storage.from(bucket).createSignedUrl(path, 900);
-  if (error || !data?.signedUrl) throw error || new Error('Media tidak tersedia');
-  cache.set(key, { url: data.signedUrl, until: Date.now() + 12 * 60 * 1000 });
-  return data.signedUrl;
+  const pending = pendingRequests.get(key);
+  if (pending) return pending;
+
+  const request = supabase.storage.from(bucket).createSignedUrl(path, 900, transform ? { transform } : undefined)
+    .then(({ data, error }) => {
+      if (error || !data?.signedUrl) throw error || new Error('Media tidak tersedia');
+      cache.set(key, { url: data.signedUrl, until: Date.now() + 12 * 60 * 1000 });
+      return data.signedUrl;
+    })
+    .finally(() => pendingRequests.delete(key));
+  pendingRequests.set(key, request);
+  return request;
 }

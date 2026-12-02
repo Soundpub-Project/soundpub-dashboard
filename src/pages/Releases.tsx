@@ -762,11 +762,13 @@ export default function Releases() {
                           />
                         )}
                         <div className="h-14 w-14 shrink-0 rounded-lg bg-muted flex items-center justify-center overflow-hidden">
-                          {release.cover_url ? (
-                            <PrivateCover src={release.cover_url} alt={release.title} className="h-full w-full object-cover" />
-                          ) : (
-                            <Disc3 className="h-6 w-6 text-muted-foreground" />
-                          )}
+                          <PrivateCover
+                            src={release.cover_url || undefined}
+                            alt={release.title}
+                            thumbnailSize={112}
+                            fallback={<Disc3 aria-hidden="true" className="h-6 w-6 text-muted-foreground" />}
+                            className="h-full w-full object-cover"
+                          />
                         </div>
                         <div className="min-w-0 flex-1 space-y-2">
                           <div className="flex items-start justify-between gap-2">
@@ -849,15 +851,13 @@ export default function Releases() {
                           )}
                           <TableCell>
                             <div className="h-10 w-10 rounded-md bg-muted flex items-center justify-center overflow-hidden">
-                              {release.cover_url ? (
-                                <PrivateCover
-                                  src={release.cover_url}
-                                  alt={release.title}
-                                  className="h-full w-full object-cover"
-                                />
-                              ) : (
-                                <Disc3 className="h-5 w-5 text-muted-foreground" />
-                              )}
+                              <PrivateCover
+                                src={release.cover_url || undefined}
+                                alt={release.title}
+                                thumbnailSize={112}
+                                fallback={<Disc3 aria-hidden="true" className="h-5 w-5 text-muted-foreground" />}
+                                className="h-full w-full object-cover"
+                              />
                             </div>
                           </TableCell>
                           <TableCell className="font-medium">
