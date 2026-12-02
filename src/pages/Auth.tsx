@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
+import { useLocation, useNavigate, Link } from 'react-router-dom';
 import { useAuth } from '@/hooks/useAuth';
 import { useSsoAuth } from '@/context/SsoAuthContext';
 import { supabase } from '@/integrations/supabase/client';
@@ -34,6 +34,7 @@ const signupSchema = z.object({
 
 export default function Auth() {
   const navigate = useNavigate();
+  const location = useLocation();
   const { signIn, signUp, user, loading: authLoading } = useAuth();
   const { ssoLoading, ssoError, ssoChecking, triggerSsoLogin } = useSsoAuth();
   const { toast } = useToast();
@@ -57,10 +58,11 @@ export default function Auth() {
   const [signupEmail, setSignupEmail] = useState('');
 
   useEffect(() => {
-    if (!authLoading && user && !ssoLoading && !isSsoCallback()) {
+    // The callback may have already changed history while this route still renders.
+    if (!authLoading && user && !ssoLoading && !isSsoCallback() && window.location.pathname === location.pathname) {
       navigate('/dashboard');
     }
-  }, [user, authLoading, ssoLoading, navigate]);
+  }, [user, authLoading, ssoLoading, location.pathname, navigate]);
 
   useEffect(() => {
     const fetchLogo = async () => {
