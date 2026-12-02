@@ -11,6 +11,10 @@ interface PendingFactor {
   setupKey: string;
 }
 
+const setupName = 'SoundPub Dashboard';
+const isInterruptedSetup = (factor: { factor_type: string; status: string; friendly_name?: string }) =>
+  factor.factor_type === 'totp' && factor.status === 'unverified' && factor.friendly_name === setupName;
+
 export function AdminMfaSettings() {
   const [factorId, setFactorId] = useState<string>();
   const [pending, setPending] = useState<PendingFactor>();
@@ -18,6 +22,7 @@ export function AdminMfaSettings() {
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(true);
   const [loaded, setLoaded] = useState(false);
+  const [hasInterruptedSetup, setHasInterruptedSetup] = useState(false);
   const [error, setError] = useState('');
   const [showSetupKey, setShowSetupKey] = useState(false);
   const [copyStatus, setCopyStatus] = useState('');
@@ -33,6 +38,7 @@ export function AdminMfaSettings() {
       ]);
       if (factors.error || assurance.error) throw factors.error || assurance.error;
       setFactorId(factors.data.totp.find(factor => factor.status === 'verified')?.id);
+      setHasInterruptedSetup(factors.data.all.some(isInterruptedSetup));
       setVerifiedSession(assurance.data.currentLevel === 'aal2');
       setLoaded(true);
     } catch {
@@ -44,14 +50,48 @@ export function AdminMfaSettings() {
 
   useEffect(() => { void load(); }, []);
 
-  const enroll = async () => {
+  const enroll = async (restart: boolean) => {
+    if (busy) return;
     setBusy(true);
     setError('');
     setShowSetupKey(false);
     setCopyStatus('');
     try {
-      const { data, error: enrollmentError } = await supabase.auth.mfa.enroll({ factorType: 'totp', issuer: 'SoundPub' });
-      if (enrollmentError) throw enrollmentError;
+      const { data: factors, error: factorsError } = await supabase.auth.mfa.listFactors();
+      if (factorsError) throw factorsError;
+      if (factors.totp.length) {
+        await load();
+        return;
+      }
+
+      const interrupted = factors.all.find(isInterruptedSetup);
+      if (interrupted) {
+        if (!restart) {
+          setHasInterruptedSetup(true);
+          return;
+        }
+        const { error: restartError } = await supabase.auth.mfa.unenroll({ factorId: interrupted.id });
+        if (restartError) {
+          await load();
+          setError('Setup sebelumnya belum bisa dibatalkan. Periksa status MFA lalu coba lagi.');
+          return;
+        }
+      }
+      setHasInterruptedSetup(false);
+
+      const { data, error: enrollmentError } = await supabase.auth.mfa.enroll({ factorType: 'totp', issuer: 'SoundPub', friendlyName: setupName });
+      if (enrollmentError) {
+        if (enrollmentError.code === 'mfa_factor_name_conflict') {
+          await load();
+          setError('Setup authenticator sudah dimulai. Gunakan pengaturan di bawah untuk melanjutkan.');
+          return;
+        }
+        if (enrollmentError.code === 'too_many_enrolled_mfa_factors') {
+          setError('Batas perangkat authenticator tercapai. Hubungi pengelola akun sebelum mencoba lagi.');
+          return;
+        }
+        throw enrollmentError;
+      }
       setPending({ id: data.id, qrCode: data.totp.qr_code, setupKey: data.totp.secret });
     } catch {
       setError('Authenticator belum bisa ditambahkan. Coba lagi.');
@@ -120,7 +160,14 @@ export function AdminMfaSettings() {
       <CardContent className="space-y-4">
         {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         {!loaded && <Button variant="outline" disabled={busy} onClick={() => void load()}>{busy ? 'Memuat…' : 'Muat ulang'}</Button>}
-        {loaded && !factorId && !pending && <Button disabled={busy} onClick={() => void enroll()}>Tambahkan Authenticator</Button>}
+        {loaded && !factorId && !pending && (
+          <div className="space-y-2">
+            {hasInterruptedSetup && <p className="text-sm text-muted-foreground">Setup sebelumnya belum selesai. Mulai ulang untuk mengganti QR dan kunci setup.</p>}
+            <Button disabled={busy} onClick={() => void enroll(hasInterruptedSetup)}>
+              {hasInterruptedSetup ? 'Mulai Ulang Setup' : 'Tambahkan Authenticator'}
+            </Button>
+          </div>
+        )}
         {loaded && factorId && verifiedSession && <p className="text-sm">MFA aktif. Sesi ini sudah terverifikasi.</p>}
         {pending && (
           <div className="flex flex-col items-start gap-4 sm:flex-row">
