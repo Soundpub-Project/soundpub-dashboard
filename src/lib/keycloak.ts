@@ -2,7 +2,7 @@ import Keycloak from 'keycloak-js';
 
 const SSO_BASE_URL = import.meta.env.VITE_SSO_BASE_URL || 'https://sso.iccn.or.id';
 const SSO_REALM = import.meta.env.VITE_SSO_REALM || 'PORTALICCN';
-const SSO_CLIENT_ID = import.meta.env.VITE_SSO_CLIENT_ID || 'Soundpub';
+const SSO_CLIENT_ID = import.meta.env.VITE_SSO_CLIENT_ID?.trim() || 'soundpub';
 const SSO_PKCE_KEY = 'Soundpub_iccn_sso_pkce';
 
 let keycloakInstance: Keycloak | null = null;

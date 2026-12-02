@@ -98,6 +98,12 @@ async function verifyJwt(
   return payload;
 }
 
+class SsoExchangeError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
 async function exchangeAuthorizationCode(
   realmUrl: string,
   clientId: string,
@@ -128,22 +134,30 @@ async function exchangeAuthorizationCode(
   });
 
   const tokenData = await tokenResp.json().catch(() => ({}));
-  if (!tokenResp.ok || !tokenData.access_token) {
-    console.error("ICCN code exchange failed:", tokenResp.status, tokenData);
-    throw new Error(tokenData.error_description || tokenData.error || "Failed to exchange SSO code");
+  if (!tokenResp.ok || typeof tokenData?.access_token !== "string" || !tokenData.access_token) {
+    const providerError = tokenData?.error;
+    const isClientError = providerError === "invalid_client" || providerError === "unauthorized_client";
+    const isInvalidGrant = providerError === "invalid_grant";
+    console.warn("ICCN code exchange failed", {
+      status: tokenResp.status,
+      code: isClientError || isInvalidGrant ? providerError : "unexpected_response",
+    });
+    if (isInvalidGrant) throw new SsoExchangeError("Kode login ICCN sudah tidak berlaku. Mulai login ICCN lagi.", 401);
+    throw new SsoExchangeError("Login ICCN sedang tidak tersedia. Coba lagi nanti.", 502);
   }
 
-  return tokenData.access_token as string;
+  return tokenData.access_token;
 }
 
 function resolveSsoClientId(configuredClientId: string | undefined, realm: string): string {
   const clientId = configuredClientId?.trim();
 
-  if (!clientId || clientId === realm || clientId === "playground" || clientId === "PORTALICCN") {
+  if (!clientId || clientId === realm || clientId === "playground" || clientId === "PORTALICCN" ||
+    (realm === "PORTALICCN" && clientId === "Soundpub")) {
     console.warn(
-      "SSO_CLIENT_ID is missing or points to a realm name; falling back to Soundpub ICCN client"
+      "SSO_CLIENT_ID is missing or uses a legacy value; using soundpub"
     );
-    return "Soundpub";
+    return "soundpub";
   }
 
   return clientId;
@@ -553,11 +567,12 @@ Deno.serve(async (req) => {
       { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
     );
   } catch (error) {
-    console.error("SSO login error:", error);
     const message = error instanceof Error ? error.message : "Internal server error";
+    const status = error instanceof SsoExchangeError ? error.status : getErrorStatus(message);
+    if (!(error instanceof SsoExchangeError)) console.error("SSO login error:", error);
     return new Response(
       JSON.stringify({ error: message }),
-      { status: getErrorStatus(message), headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      { status, headers: { ...corsHeaders, "Content-Type": "application/json" } }
     );
   }
 });
