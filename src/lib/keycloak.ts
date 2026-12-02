@@ -14,6 +14,7 @@ interface StoredPkceState {
   codeVerifier: string;
   redirectUri: string;
   createdAt: number;
+  linkAccountId?: string;
 }
 
 export interface SsoCallbackParams {
@@ -85,13 +86,19 @@ async function sha256Base64Url(value: string): Promise<string> {
   return base64UrlEncode(new Uint8Array(digest));
 }
 
-async function createSsoLoginUrl(options?: { prompt?: 'none'; redirectUri?: string }): Promise<string> {
+async function createSsoLoginUrl(options?: {
+  prompt?: 'none' | 'login';
+  redirectUri?: string;
+  linkAccountId?: string;
+}): Promise<string> {
   const redirectUri = options?.redirectUri || getRedirectUri();
   const state = randomBase64Url(16);
   const codeVerifier = randomBase64Url(32);
   const codeChallenge = await sha256Base64Url(codeVerifier);
 
-  const stored: StoredPkceState = { state, codeVerifier, redirectUri, createdAt: Date.now() };
+  const stored: StoredPkceState = {
+    state, codeVerifier, redirectUri, createdAt: Date.now(), linkAccountId: options?.linkAccountId,
+  };
   sessionStorage.setItem(SSO_PKCE_KEY, JSON.stringify(stored));
 
   const url = new URL(`${SSO_BASE_URL}/realms/${SSO_REALM}/protocol/openid-connect/auth`);
@@ -235,6 +242,10 @@ export async function initKeycloakAndLogin(): Promise<void> {
 
 export async function initSsoPromptNone(redirectUri?: string): Promise<void> {
   window.location.href = await createSsoLoginUrl({ prompt: 'none', redirectUri });
+}
+
+export async function initIccnAccountLink(accountId: string): Promise<void> {
+  window.location.href = await createSsoLoginUrl({ prompt: 'login', linkAccountId: accountId });
 }
 
 export function keycloakLogout(): void {

@@ -15,6 +15,7 @@ import { useTheme } from '@/hooks/useTheme';
 import { Separator } from '@/components/ui/separator';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { AuthEnvironmentNotice } from '@/components/auth/AuthEnvironmentNotice';
+import { isSsoCallback } from '@/lib/keycloak';
 
 const loginSchema = z.object({
   email: z.string().email('Email tidak valid'),
@@ -56,10 +57,10 @@ export default function Auth() {
   const [signupEmail, setSignupEmail] = useState('');
 
   useEffect(() => {
-    if (!authLoading && user) {
+    if (!authLoading && user && !ssoLoading && !isSsoCallback()) {
       navigate('/dashboard');
     }
-  }, [user, authLoading, navigate]);
+  }, [user, authLoading, ssoLoading, navigate]);
 
   useEffect(() => {
     const fetchLogo = async () => {

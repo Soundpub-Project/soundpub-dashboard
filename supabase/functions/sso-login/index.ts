@@ -105,6 +105,62 @@ class SsoExchangeError extends Error {
   }
 }
 
+const OTHER_PROVIDER_ERROR =
+  "Akun SoundPub sudah terdaftar dengan metode login lain. Jika memakai Google, masuk dengan Google, lalu buka Pengaturan dan pilih Hubungkan ICCN.";
+
+function sameEmail(first: string | null | undefined, second: string): boolean {
+  return first?.toLowerCase() === second.toLowerCase();
+}
+
+async function requireActiveNonprivilegedProfile(
+  supabaseAdmin: ReturnType<typeof createSoundpubClient>,
+  profile: { id: string; status: string | null },
+): Promise<void> {
+  if (profile.status !== "active") {
+    throw new SsoExchangeError("Akun ini tidak dapat menggunakan SSO ICCN.", 403);
+  }
+
+  const { data, error } = await supabaseAdmin
+    .from("user_roles").select("role").eq("user_id", profile.id)
+    .in("role", ["admin", "superadmin"]).limit(1);
+  if (error) {
+    console.error("ICCN role check failed", { code: error.code });
+    throw new SsoExchangeError("Status akun gagal diperiksa. Coba lagi nanti.", 500);
+  }
+  if (data?.length) {
+    throw new SsoExchangeError("Akun ini tidak dapat menggunakan SSO ICCN.", 403);
+  }
+}
+
+async function claimIccnSubject(
+  supabaseAdmin: ReturnType<typeof createSoundpubClient>,
+  profile: { id: string; email: string; sso_provider: string | null; sso_user_id: string | null },
+  subject: string,
+): Promise<void> {
+  if (profile.sso_user_id === subject) return;
+  if (profile.sso_user_id !== null) {
+    throw new SsoExchangeError("Akun SoundPub sudah tertaut ke identitas ICCN lain.", 403);
+  }
+
+  const update = supabaseAdmin.from("profiles").update({ sso_user_id: subject })
+    .eq("id", profile.id).eq("email", profile.email).eq("status", "active").is("sso_user_id", null);
+  const { data, error } = await (profile.sso_provider === null
+    ? update.is("sso_provider", null)
+    : update.eq("sso_provider", profile.sso_provider))
+    .select("id").maybeSingle();
+
+  if (error?.code === "23505") {
+    throw new SsoExchangeError("Identitas ICCN sudah tertaut ke akun SoundPub lain.", 409);
+  }
+  if (error) {
+    console.error("ICCN identity link failed", { code: error.code });
+    throw new SsoExchangeError("Identitas ICCN gagal ditautkan. Coba lagi nanti.", 500);
+  }
+  if (!data) {
+    throw new SsoExchangeError("Data akun berubah saat penautan. Mulai penautan lagi.", 409);
+  }
+}
+
 function hasAudience(payload: Record<string, unknown>, allowed: string[]): boolean {
   const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
   return audiences.every((aud) => typeof aud === "string") && audiences.some((aud) => allowed.includes(aud));
@@ -350,7 +406,13 @@ Deno.serve(async (req) => {
   }
 
   try {
-    const { keycloak_token, keycloak_id_token, code, redirect_uri, code_verifier } = await req.json();
+    const { keycloak_token, keycloak_id_token, code, redirect_uri, code_verifier, intent } = await req.json();
+    const linking = intent === "link";
+    if (linking && (keycloak_token || typeof code !== "string" || !code ||
+        typeof code_verifier !== "string" || !/^[A-Za-z0-9._~-]{43,128}$/.test(code_verifier) ||
+        typeof redirect_uri !== "string" || !redirect_uri)) {
+      throw new SsoExchangeError("Mulai penautan ICCN dari Pengaturan SoundPub.", 400);
+    }
     if (!keycloak_token && !code) {
       return new Response(
         JSON.stringify({ error: "keycloak_token or code is required" }),
@@ -434,13 +496,6 @@ Deno.serve(async (req) => {
     const ssoUserId = ssoSubject;
     const ssoUserType = (payload.type as string) || null;
 
-    if (!email) {
-      return new Response(
-        JSON.stringify({ error: "No email in token" }),
-        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
-    }
-
     const supabaseUrl = Deno.env.get("SUPABASE_URL");
     const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
 
@@ -456,112 +511,158 @@ Deno.serve(async (req) => {
       auth: { autoRefreshToken: false, persistSession: false },
     });
 
-    const iccnMediaLabelId = await resolveIccnMediaLabelId(
-      supabaseAdmin,
-      Deno.env.get("ICCN_MEDIA_LABEL_ID") ?? null
-    );
+    const profileFields =
+      "id, email, sso_provider, parent_label_id, avatar_url, phone, city, province, sso_user_id, sso_user_type, status";
+    let accountId: string | undefined;
+    if (linking) {
+      const sessionToken = req.headers.get("Authorization")?.match(/^Bearer (\S+)$/i)?.[1];
+      if (!sessionToken) {
+        throw new SsoExchangeError("Masuk ke SoundPub dengan Google lalu ulangi penautan.", 401);
+      }
 
-    const { data: existingProfile } = await supabaseAdmin
-      .from("profiles")
-      .select("id, email, sso_provider, parent_label_id, avatar_url, phone, city, province, sso_user_id, sso_user_type, artist_profile_completed, status")
-      .eq("email", email)
-      .maybeSingle();
+      const { data: { user }, error } = await supabaseAdmin.auth.getUser(sessionToken);
+      if (error || !user?.email_confirmed_at) {
+        throw new SsoExchangeError("Masuk ke SoundPub dengan Google lalu ulangi penautan.", 401);
+      }
+      // Supabase Auth has verified this exact token. Require a primary login session.
+      const { amr } = decodeJwtPayload(sessionToken);
+      if (!Array.isArray(amr) || !amr.some((entry) => entry?.method === "oauth" || entry?.method === "password")) {
+        throw new SsoExchangeError("Masuk ke SoundPub dengan Google lalu ulangi penautan.", 403);
+      }
+      if (!sameEmail(user.email, email)) {
+        throw new SsoExchangeError("Email ICCN harus sama dengan email akun SoundPub yang sedang masuk.", 403);
+      }
+      accountId = user.id;
+    }
+
+    const profileQuery = supabaseAdmin.from("profiles").select(profileFields);
+    const { data: foundProfile, error: profileError } = await (accountId
+      ? profileQuery.eq("id", accountId)
+      : profileQuery.eq("sso_user_id", ssoUserId)).maybeSingle();
+    if (profileError) {
+      console.error("ICCN profile lookup failed", { code: profileError.code });
+      throw new SsoExchangeError("Akun SoundPub gagal diperiksa. Coba lagi nanti.", 500);
+    }
+
+    let existingProfile = foundProfile;
+    if (!linking && !existingProfile) {
+      const { data, error } = await supabaseAdmin
+        .from("profiles").select(profileFields).eq("email", email).maybeSingle();
+      if (error) {
+        console.error("ICCN email lookup failed", { code: error.code });
+        throw new SsoExchangeError("Akun SoundPub gagal diperiksa. Coba lagi nanti.", 500);
+      }
+      existingProfile = data;
+    }
+
+    if (existingProfile) {
+      await requireActiveNonprivilegedProfile(supabaseAdmin, existingProfile);
+      if (!sameEmail(existingProfile.email, email)) {
+        throw new SsoExchangeError("Email ICCN berbeda dari email akun SoundPub.", 403);
+      }
+    }
+    if (linking) {
+      if (existingProfile?.sso_provider !== "google") {
+        throw new SsoExchangeError("Penautan ini tersedia untuk akun SoundPub yang memakai Google.", 403);
+      }
+      await claimIccnSubject(supabaseAdmin, existingProfile, ssoUserId);
+      return new Response(JSON.stringify({ linked: true }),
+        { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
 
     let userId: string;
 
-    if (existingProfile) {
-      const privilegedRoles = ["admin", "superadmin"];
-      const { data: currentRole } = await supabaseAdmin
-        .from("user_roles").select("role").eq("user_id", existingProfile.id).maybeSingle();
-      if (privilegedRoles.includes(String(currentRole?.role || "").toLowerCase()) ||
-          String(existingProfile.status || "").toLowerCase() !== "active") {
-        return new Response(JSON.stringify({ error: "Account cannot be linked automatically" }),
-          { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    if (existingProfile?.sso_provider && existingProfile.sso_provider !== "iccn") {
+      if (existingProfile.sso_provider !== "google" || !existingProfile.sso_user_id) {
+        throw new SsoExchangeError(OTHER_PROVIDER_ERROR, 403);
       }
-      if (existingProfile.sso_provider && existingProfile.sso_provider !== "iccn") {
-        return new Response(JSON.stringify({ error: "Account uses another identity provider" }),
-          { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
-      }
-      if (existingProfile.sso_user_id && existingProfile.sso_user_id !== ssoUserId) {
-        return new Response(JSON.stringify({ error: "SSO identity mismatch" }),
-          { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
-      }
-      if (String(existingProfile.email).toLowerCase() !== email.toLowerCase()) {
-        return new Response(JSON.stringify({ error: "Account email mismatch" }),
-          { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      if (existingProfile.sso_user_id !== ssoUserId) {
+        throw new SsoExchangeError("Akun SoundPub sudah tertaut ke identitas ICCN lain.", 403);
       }
       userId = existingProfile.id;
-
-      // Only update fields that are NOT already set â€” never overwrite existing data
-      const updates: Record<string, unknown> = {};
-      if (!existingProfile.sso_provider) updates.sso_provider = "iccn";
-      if (!existingProfile.parent_label_id) updates.parent_label_id = iccnMediaLabelId;
-      if (!existingProfile.avatar_url && avatarFromSso) updates.avatar_url = avatarFromSso;
-      if (!(existingProfile as Record<string, unknown>).phone && phoneFromSso) updates.phone = phoneFromSso;
-      if (!(existingProfile as Record<string, unknown>).city && cityFromSso) updates.city = cityFromSso;
-      if (!(existingProfile as Record<string, unknown>).province && provinceFromSso) updates.province = provinceFromSso;
-      if (!(existingProfile as Record<string, unknown>).sso_user_id && ssoUserId) updates.sso_user_id = ssoUserId;
-      if (!(existingProfile as Record<string, unknown>).sso_user_type && ssoUserType) updates.sso_user_type = ssoUserType;
-
-      if (Object.keys(updates).length > 0) {
-        // Preserve existing values â€” only fill in what's missing
-        updates.sso_provider = updates.sso_provider || existingProfile.sso_provider;
-        updates.parent_label_id = updates.parent_label_id || existingProfile.parent_label_id;
-
-        await syncProfile(supabaseAdmin, userId, updates);
+      const { data: { user }, error } = await supabaseAdmin.auth.admin.getUserById(userId);
+      if (error || !user?.email_confirmed_at || !sameEmail(user.email, email)) {
+        throw new SsoExchangeError("Email akun SoundPub dan ICCN gagal dicocokkan.", 403);
       }
-
-      await ensureArtistRole(supabaseAdmin, userId);
-      await ensureArtistEntry(supabaseAdmin, iccnMediaLabelId, name);
     } else {
-      const randomPassword = crypto.randomUUID() + crypto.randomUUID();
-      const { data: newUser, error: createError } =
-        await supabaseAdmin.auth.admin.createUser({
-          email,
-          password: randomPassword,
-          email_confirm: true,
-          user_metadata: { full_name: name, password_set: false },
+      const iccnMediaLabelId = await resolveIccnMediaLabelId(
+        supabaseAdmin,
+        Deno.env.get("ICCN_MEDIA_LABEL_ID") ?? null
+      );
+
+      if (existingProfile) {
+        userId = existingProfile.id;
+        await claimIccnSubject(supabaseAdmin, existingProfile, ssoUserId);
+        // Only update fields that are NOT already set â€” never overwrite existing data
+        const updates: Record<string, unknown> = {};
+        if (!existingProfile.sso_provider) updates.sso_provider = "iccn";
+        if (!existingProfile.parent_label_id) updates.parent_label_id = iccnMediaLabelId;
+        if (!existingProfile.avatar_url && avatarFromSso) updates.avatar_url = avatarFromSso;
+        if (!existingProfile.phone && phoneFromSso) updates.phone = phoneFromSso;
+        if (!existingProfile.city && cityFromSso) updates.city = cityFromSso;
+        if (!existingProfile.province && provinceFromSso) updates.province = provinceFromSso;
+        if (!existingProfile.sso_user_type && ssoUserType) updates.sso_user_type = ssoUserType;
+
+        if (Object.keys(updates).length > 0) {
+          // Preserve existing values â€” only fill in what's missing
+          updates.sso_provider = updates.sso_provider || existingProfile.sso_provider;
+          updates.parent_label_id = updates.parent_label_id || existingProfile.parent_label_id;
+
+          await syncProfile(supabaseAdmin, userId, updates);
+        }
+
+        await ensureArtistRole(supabaseAdmin, userId);
+        await ensureArtistEntry(supabaseAdmin, iccnMediaLabelId, name);
+      } else {
+        const randomPassword = crypto.randomUUID() + crypto.randomUUID();
+        const { data: newUser, error: createError } =
+          await supabaseAdmin.auth.admin.createUser({
+            email,
+            password: randomPassword,
+            email_confirm: true,
+            user_metadata: { full_name: name, password_set: false },
+          });
+
+        if (createError || !newUser?.user) {
+          console.error("Error creating user:", createError);
+          return new Response(
+            JSON.stringify({ error: "Failed to create user" }),
+            { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+          );
+        }
+
+        userId = newUser.user.id;
+
+        const profileReady = await waitForProfile(supabaseAdmin, userId);
+        if (!profileReady) {
+          console.error("Profile not created by trigger after max retries");
+          return new Response(
+            JSON.stringify({ error: "Profile creation timeout" }),
+            { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+          );
+        }
+
+        await syncProfile(supabaseAdmin, userId, {
+          full_name: name,
+          sso_provider: "iccn",
+          parent_label_id: iccnMediaLabelId,
+          password_set: false,
+          artist_profile_completed: false,
+          ...(avatarFromSso ? { avatar_url: avatarFromSso } : {}),
+          ...(phoneFromSso ? { phone: phoneFromSso } : {}),
+          ...(cityFromSso ? { city: cityFromSso } : {}),
+          ...(provinceFromSso ? { province: provinceFromSso } : {}),
+          sso_user_id: ssoUserId,
+          ...(ssoUserType ? { sso_user_type: ssoUserType } : {}),
         });
 
-      if (createError || !newUser?.user) {
-        console.error("Error creating user:", createError);
-        return new Response(
-          JSON.stringify({ error: "Failed to create user" }),
-          { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-        );
+        await supabaseAdmin
+          .from("user_roles")
+          .update({ role: "artist" })
+          .eq("user_id", userId);
+
+        await ensureArtistEntry(supabaseAdmin, iccnMediaLabelId, name);
       }
-
-      userId = newUser.user.id;
-
-      const profileReady = await waitForProfile(supabaseAdmin, userId);
-      if (!profileReady) {
-        console.error("Profile not created by trigger after max retries");
-        return new Response(
-          JSON.stringify({ error: "Profile creation timeout" }),
-          { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-        );
-      }
-
-      await syncProfile(supabaseAdmin, userId, {
-        full_name: name,
-        sso_provider: "iccn",
-        parent_label_id: iccnMediaLabelId,
-        password_set: false,
-        artist_profile_completed: false,
-        ...(avatarFromSso ? { avatar_url: avatarFromSso } : {}),
-        ...(phoneFromSso ? { phone: phoneFromSso } : {}),
-        ...(cityFromSso ? { city: cityFromSso } : {}),
-        ...(provinceFromSso ? { province: provinceFromSso } : {}),
-        ...(ssoUserId ? { sso_user_id: ssoUserId } : {}),
-        ...(ssoUserType ? { sso_user_type: ssoUserType } : {}),
-      });
-
-      await supabaseAdmin
-        .from("user_roles")
-        .update({ role: "artist" })
-        .eq("user_id", userId);
-
-      await ensureArtistEntry(supabaseAdmin, iccnMediaLabelId, name);
     }
 
     const { data: linkData, error: linkError } =
@@ -570,7 +671,7 @@ Deno.serve(async (req) => {
         email,
       });
 
-    if (linkError || !linkData) {
+    if (linkError || linkData?.user?.id !== userId) {
       console.error("Error generating link:", linkError);
       return new Response(
         JSON.stringify({ error: "Failed to generate session" }),
@@ -584,7 +685,7 @@ Deno.serve(async (req) => {
         type: "magiclink",
       });
 
-    if (sessionError || !sessionData?.session) {
+    if (sessionError || !sessionData?.session || sessionData.user?.id !== userId) {
       console.error("Error verifying OTP:", sessionError);
       return new Response(
         JSON.stringify({ error: "Failed to create session" }),

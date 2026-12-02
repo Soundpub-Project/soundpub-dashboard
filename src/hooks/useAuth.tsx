@@ -24,6 +24,7 @@ interface Profile {
   subscription_status: string | null;
   subscription_upgraded_at: string | null;
   sso_provider: string | null;
+  sso_user_id: string | null;
   artist_profile_completed: boolean | null;
   email_verified: boolean | null;
   created_at: string;

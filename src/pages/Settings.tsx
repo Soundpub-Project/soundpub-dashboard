@@ -17,6 +17,7 @@ import { IccnIntegrationSettings } from '@/components/settings/IccnIntegrationSe
 import { EmailNotificationSettings } from '@/components/settings/EmailNotificationSettings';
 import { AuthNoticeSettings } from '@/components/settings/AuthNoticeSettings';
 import { AdminMfaSettings } from '@/components/settings/AdminMfaSettings';
+import { initIccnAccountLink } from '@/lib/keycloak';
 
 export default function Settings() {
   const { profile, user, role, isAdmin, isLabel, isWhitelabel, isSsoUser, refreshProfile } = useAuth();
@@ -27,6 +28,7 @@ export default function Settings() {
   const [loading, setLoading] = useState(false);
   const [passwordLoading, setPasswordLoading] = useState(false);
   const [avatarLoading, setAvatarLoading] = useState(false);
+  const [iccnLinkLoading, setIccnLinkLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const avatarInputRef = useRef<HTMLInputElement>(null);
@@ -39,6 +41,17 @@ export default function Settings() {
     newPassword: '',
     confirmPassword: '',
   });
+
+  const handleIccnLink = async () => {
+    if (!user) return;
+    setIccnLinkLoading(true);
+    try {
+      await initIccnAccountLink(user.id);
+    } catch {
+      toast({ title: 'Gagal membuka login ICCN', variant: 'destructive' });
+      setIccnLinkLoading(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -486,6 +499,24 @@ export default function Settings() {
                 <CardDescription>Informasi akun Anda</CardDescription>
               </CardHeader>
               <CardContent className="space-y-4">
+                {isGoogleUser && role && !isAdmin && profile?.status === 'active' && (
+                  <div className="space-y-2 rounded-lg bg-muted/30 p-3">
+                    <p className="font-medium">Login SSO ICCN</p>
+                    {profile.sso_user_id ? (
+                      <p className="text-sm text-muted-foreground">SSO ICCN terhubung.</p>
+                    ) : (
+                      <>
+                        <p className="text-sm text-muted-foreground">
+                          Gunakan akun ICCN dengan email yang sama untuk menambahkan metode login.
+                        </p>
+                        <Button type="button" variant="outline" disabled={iccnLinkLoading} onClick={handleIccnLink}>
+                          {iccnLinkLoading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                          Hubungkan ICCN
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                )}
                 <div className="flex justify-between items-center p-3 rounded-lg bg-muted/30">
                   <div>
                     <p className="font-medium">Status Akun</p>

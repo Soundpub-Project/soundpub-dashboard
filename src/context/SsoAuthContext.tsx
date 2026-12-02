@@ -2,10 +2,11 @@ import { createContext, useContext, useState, useEffect, useCallback, useRef, Re
 import { useNavigate, useLocation } from 'react-router-dom';
 import { supabase } from '@/integrations/supabase/client';
 import { useQueryClient } from '@tanstack/react-query';
+import { toast } from 'sonner';
+import { useAuth } from '@/hooks/useAuth';
 import {
   initKeycloakSilent,
   initKeycloakAndLogin,
-  initSsoPromptNone,
   getToken,
   getIdToken,
   keycloakLogout,
@@ -15,7 +16,6 @@ import {
   setupTokenRefresh,
   markSsoActive,
   clearSsoActive,
-  wasSsoActive,
 } from '@/lib/keycloak';
 import { clearSessionLimit, isSessionExpired } from '@/lib/sessionLimit';
 
@@ -32,6 +32,23 @@ const SsoAuthContext = createContext<SsoAuthContextType | undefined>(undefined);
 const SSO_PROMPT_NONE_TRIED_KEY = 'Soundpub_iccn_prompt_none_tried';
 const SSO_EXCHANGE_KEY = 'Soundpub_iccn_exchange_key';
 
+async function requestIccnExchange(body: Record<string, string | undefined | null>, sessionToken?: string) {
+  const response = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/sso-login`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await response.json();
+  if (!response.ok) {
+    const detail = data.details ? ` (${JSON.stringify(data.details)})` : '';
+    throw new Error(`${data.error || 'SSO login failed'}${detail}`);
+  }
+  return data;
+}
+
 export function SsoAuthProvider({ children }: { children: ReactNode }) {
   const [ssoLoading, setSsoLoading] = useState(false);
   const [ssoAuthenticated, setSsoAuthenticated] = useState(false);
@@ -41,32 +58,19 @@ export function SsoAuthProvider({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
   const location = useLocation();
   const queryClient = useQueryClient();
+  const { refreshProfile } = useAuth();
+  const refreshProfileRef = useRef(refreshProfile);
+  useEffect(() => { refreshProfileRef.current = refreshProfile; }, [refreshProfile]);
 
   const exchangeToken = useCallback(async (payload: { keycloakToken?: string; keycloakIdToken?: string; code?: string; redirectUri?: string; codeVerifier?: string | null }) => {
     try {
-      const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
-      const functionUrl = `${supabaseUrl}/functions/v1/sso-login`;
-
-      console.log('SSO: Exchanging token with edge function:', functionUrl);
-      const resp = await fetch(functionUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...(payload.keycloakToken ? { keycloak_token: payload.keycloakToken } : {}),
-          ...(payload.keycloakIdToken ? { keycloak_id_token: payload.keycloakIdToken } : {}),
-          ...(payload.code ? { code: payload.code } : {}),
-          ...(payload.redirectUri ? { redirect_uri: payload.redirectUri } : {}),
-          ...(payload.codeVerifier ? { code_verifier: payload.codeVerifier } : {}),
-        }),
+      const data = await requestIccnExchange({
+        keycloak_token: payload.keycloakToken,
+        keycloak_id_token: payload.keycloakIdToken,
+        code: payload.code,
+        redirect_uri: payload.redirectUri,
+        code_verifier: payload.codeVerifier,
       });
-
-      const data = await resp.json();
-      console.log('SSO: Edge function response status:', resp.status);
-
-      if (!resp.ok) {
-        const detail = data.details ? ` (${JSON.stringify(data.details)})` : '';
-        throw new Error(`${data.error || 'SSO login failed'}${detail}`);
-      }
 
       const { error } = await supabase.auth.setSession({
         access_token: data.access_token,
@@ -96,7 +100,8 @@ export function SsoAuthProvider({ children }: { children: ReactNode }) {
     let cancelled = false;
 
     const run = async () => {
-      if (isSessionExpired()) {
+      const isCallback = isSsoCallback();
+      if (!isCallback && isSessionExpired()) {
         setSsoLoading(false);
         setSsoChecking(false);
         return;
@@ -108,8 +113,6 @@ export function SsoAuthProvider({ children }: { children: ReactNode }) {
       // Don't run silent check if user already has a Supabase session.
       const { data: existingSession } = await supabase.auth.getSession();
       if (cancelled) return;
-
-      const isCallback = isSsoCallback();
 
       if (!isCallback && existingSession.session) {
         // Already logged in via Supabase — skip silent check to avoid duplicate exchange.
@@ -128,6 +131,36 @@ export function SsoAuthProvider({ children }: { children: ReactNode }) {
         if (isCallback) {
           exchangedRef.current = true;
           const callback = getSsoCallbackParams();
+          const storedPkce = consumeStoredPkceState(callback.state);
+
+          if (storedPkce?.linkAccountId) {
+            window.history.replaceState({}, '', window.location.pathname);
+            const session = existingSession.session;
+            if (session?.user.id !== storedPkce.linkAccountId || isSessionExpired()) {
+              setSsoError('Sesi SoundPub berubah atau berakhir. Masuk kembali lalu ulangi penautan ICCN dari Pengaturan.');
+              if (session) toast.error('Akun SoundPub berubah. Masuk ke akun semula untuk menautkan ICCN.');
+              return;
+            }
+            try {
+              if (callback.error || !callback.code) {
+                throw new Error('Penautan ICCN dibatalkan atau gagal. Coba lagi dari Pengaturan.');
+              }
+              const result = await requestIccnExchange({
+                intent: 'link',
+                code: callback.code,
+                redirect_uri: storedPkce.redirectUri,
+                code_verifier: storedPkce.codeVerifier,
+              }, session.access_token);
+              if (result.linked !== true) throw new Error('Penautan ICCN belum terkonfirmasi.');
+              await refreshProfileRef.current();
+              toast.success('SSO ICCN berhasil dihubungkan.');
+            } catch (error) {
+              toast.error(error instanceof Error ? error.message : 'Penautan ICCN gagal.');
+            }
+            if (!cancelled) navigate('/dashboard/settings', { replace: true });
+            return;
+          }
+
           if (callback.error) {
             if (callback.error === 'login_required') {
               sessionStorage.setItem(SSO_PROMPT_NONE_TRIED_KEY, 'true');
@@ -147,7 +180,6 @@ export function SsoAuthProvider({ children }: { children: ReactNode }) {
             return;
           }
 
-          const storedPkce = consumeStoredPkceState(callback.state);
           console.log('SSO: Callback params parsed, exchanging authorization code...', 'hasPkce:', !!storedPkce?.codeVerifier);
           if (!storedPkce?.codeVerifier) {
             console.warn('SSO: Missing PKCE verifier for callback state; not exchanging stale authorization code');
