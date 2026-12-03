@@ -1858,6 +1858,8 @@ public: {
           isrc: string | null
           lyricist: string | null
           lyrics: string | null
+          preview_end_seconds: number | null
+          preview_start_seconds: number | null
           release_id: string
           title: string
           updated_at: string | null
@@ -1879,6 +1881,8 @@ public: {
           isrc?: string | null
           lyricist?: string | null
           lyrics?: string | null
+          preview_end_seconds?: number | null
+          preview_start_seconds?: number | null
           release_id: string
           title: string
           updated_at?: string | null
@@ -1900,6 +1904,8 @@ public: {
           isrc?: string | null
           lyricist?: string | null
           lyrics?: string | null
+          preview_end_seconds?: number | null
+          preview_start_seconds?: number | null
           release_id?: string
           title?: string
           updated_at?: string | null

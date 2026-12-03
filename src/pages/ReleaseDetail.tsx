@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef } from 'react';
 import { PrivateCover } from '@/components/releases/PrivateCover';
 import { resolvePrivateMedia } from '@/lib/privateMedia';
+import { formatAudioTime, getTrackPreview } from '@/lib/releaseMedia';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/hooks/useAuth';
 import { supabase } from '@/integrations/supabase/client';
@@ -122,6 +123,8 @@ interface Track {
   created_at: string;
   audio_url: string | null;
   clip_url: string | null;
+  preview_start_seconds: number | null;
+  preview_end_seconds: number | null;
   contributors: unknown;
   explicit_lyrics: boolean | null;
   duration: number | null;
@@ -441,6 +444,8 @@ export default function ReleaseDetail() {
           lyricist: track.lyricist,
           genre: track.genre,
           duration: track.duration,
+          preview_start_seconds: track.preview_start_seconds,
+          preview_end_seconds: track.preview_end_seconds,
           explicit_lyrics: track.explicit_lyrics,
           lyrics: track.lyrics,
           contributors: getContributors(track.contributors),
@@ -800,13 +805,14 @@ export default function ReleaseDetail() {
                           <TableHead>Genre</TableHead>
                           <TableHead className="w-16">Audio</TableHead>
                           {isAdmin && <TableHead className="w-16">Full Audio</TableHead>}
-                          {isAdmin && <TableHead className="w-16">Clip</TableHead>}
+                          <TableHead>Preview</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
                         {tracks.map((track, index) => {
                           const audioIndex = tracksWithAudio.findIndex(t => t.id === track.id);
                           const isCurrentTrack = currentTrackIndex !== null && tracksWithAudio[currentTrackIndex]?.id === track.id;
+                          const preview = getTrackPreview(track.preview_start_seconds, track.preview_end_seconds);
                           
                           return (
                             <TableRow key={track.id} className={isCurrentTrack ? 'bg-primary/10' : ''}>
@@ -871,16 +877,22 @@ export default function ReleaseDetail() {
                                   )}
                                 </TableCell>
                               )}
-                              {isAdmin && (
-                                <TableCell>
-                                  {track.clip_url ? (
+                              <TableCell>
+                                <div className="flex items-center gap-2">
+                                  {preview && (
+                                    <span className="whitespace-nowrap text-sm tabular-nums">
+                                      {formatAudioTime(preview.start)} – {formatAudioTime(preview.end)}
+                                    </span>
+                                  )}
+                                  {isAdmin && track.clip_url && (
                                     <Button
                                       variant="ghost"
                                       size="icon"
                                       className="h-8 w-8"
                                       onClick={() => downloadAudio(track, track.clip_url!, ' (clip)')}
                                       disabled={downloadingTrackId === track.id}
-                                      title="Download audio clip"
+                                      title="Unduh klip lama"
+                                      aria-label="Unduh klip lama"
                                     >
                                       {downloadingTrackId === track.id ? (
                                         <Loader2 className="h-4 w-4 animate-spin" />
@@ -888,11 +900,12 @@ export default function ReleaseDetail() {
                                         <Download className="h-4 w-4 text-muted-foreground" />
                                       )}
                                     </Button>
-                                  ) : (
+                                  )}
+                                  {!preview && !(isAdmin && track.clip_url) && (
                                     <span className="text-xs text-muted-foreground">-</span>
                                   )}
-                                </TableCell>
-                              )}
+                                </div>
+                              </TableCell>
                             </TableRow>
                           );
                         })}

@@ -19,7 +19,7 @@ const steps = [
   {
     number: 2,
     title: 'Daftar Lagu',
-    description: 'Track, artist, kontributor, file audio, dan clip audio.',
+    description: 'Track, artist, kontributor, audio utama, dan rentang preview.',
     icon: ListMusic,
   },
 ];

@@ -55,6 +55,7 @@ import { Badge } from "@/components/ui/badge";
 import { Check, ChevronsUpDown } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { MediaUploadSection } from "./MediaUploadSection";
+import { getMinimumReleaseDate, getTrackPreview, type LocalTrackAudio } from "@/lib/releaseMedia";
 import { ArtistSelector } from "./ArtistSelector";
 import { ContributorSelector } from "./ContributorSelector";
 import { createXenditInvoice, openXenditInvoice } from "@/lib/xendit";
@@ -131,6 +132,8 @@ const trackSchema = z.object({
   contributors: z.array(contributorSchema).optional().default([]),
   audio_url: z.string().optional().nullable(),
   clip_url: z.string().optional().nullable(),
+  preview_start_seconds: z.number().int().nonnegative().nullish(),
+  preview_end_seconds: z.number().int().nonnegative().nullish(),
   duration: z.number().optional().nullable(),
 });
 
@@ -212,6 +215,8 @@ interface Track {
   contributors?: { name: string; type: string; role: string }[];
   audio_url?: string | null;
   clip_url?: string | null;
+  preview_start_seconds?: number | null;
+  preview_end_seconds?: number | null;
   duration?: number | null;
 }
 
@@ -257,6 +262,9 @@ export function ReleaseFormPage({
   );
 
   const isEditMode = !!release;
+  const localAudioFiles = useRef(new Map<string, LocalTrackAudio>());
+  const [activeAudioUploads, setActiveAudioUploads] = useState(0);
+  const minimumReleaseDate = getMinimumReleaseDate();
   const areTrackCreditsRequired = !lyricsOnlyMode;
   const requiresRegisteredLabelArtist =
     (isLabel || isWhitelabel) && !lyricsOnlyMode;
@@ -713,6 +721,8 @@ export function ReleaseFormPage({
                     : [],
                 audio_url: t.audio_url || null,
                 clip_url: t.clip_url || null,
+                preview_start_seconds: t.preview_start_seconds ?? null,
+                preview_end_seconds: t.preview_end_seconds ?? null,
                 duration: t.duration || null,
               }))
             : [
@@ -835,7 +845,21 @@ export function ReleaseFormPage({
     }
   };
 
+  function validateReleaseDate(value?: string) {
+    const earliest = getMinimumReleaseDate();
+    if (!value || value === release?.release_date || value >= earliest) {
+      form.clearErrors("release_date");
+      return true;
+    }
+
+    const message = `Tanggal rilis paling awal ${earliest.split("-").reverse().join("/")} (H+7).`;
+    form.setError("release_date", { type: "min", message });
+    toast.error(message);
+    return false;
+  }
+
   const onSubmit = async (values: ReleaseFormValues) => {
+    if (activeAudioUploads || (!lyricsOnlyMode && !validateReleaseDate(values.release_date))) return;
     if (!user) {
       toast.error("Anda harus login terlebih dahulu");
       return;
@@ -968,6 +992,8 @@ export function ReleaseFormPage({
                 contributors: track.contributors || [],
                 audio_url: track.audio_url || null,
                 clip_url: track.clip_url || null,
+                preview_start_seconds: track.preview_start_seconds ?? null,
+                preview_end_seconds: track.preview_end_seconds ?? null,
                 duration: track.duration || null,
               })
               .eq("id", track.id);
@@ -990,6 +1016,8 @@ export function ReleaseFormPage({
               contributors: track.contributors || [],
               audio_url: track.audio_url || null,
               clip_url: track.clip_url || null,
+              preview_start_seconds: track.preview_start_seconds ?? null,
+              preview_end_seconds: track.preview_end_seconds ?? null,
               duration: track.duration || null,
             });
 
@@ -1082,6 +1110,8 @@ export function ReleaseFormPage({
             contributors: track.contributors || [],
             audio_url: track.audio_url || null,
             clip_url: track.clip_url || null,
+            preview_start_seconds: track.preview_start_seconds ?? null,
+            preview_end_seconds: track.preview_end_seconds ?? null,
             duration: track.duration || null,
           };
         });
@@ -1122,6 +1152,7 @@ export function ReleaseFormPage({
   };
 
   const handlePayment = async () => {
+    if (activeAudioUploads || !validateReleaseDate(form.getValues("release_date"))) return;
     if (!ensureRegisteredLabelArtist(form.getValues("artist_name"))) {
       return;
     }
@@ -1176,7 +1207,7 @@ export function ReleaseFormPage({
 
       if (isEditMode && release) {
         // Update existing release
-        await supabase
+        const { error: releaseError } = await supabase
           .from("releases")
           .update({
             upc: values.upc || null,
@@ -1193,6 +1224,7 @@ export function ReleaseFormPage({
             ...(coverUrl ? { cover_url: coverUrl } : {}),
           })
           .eq("id", release.id);
+        if (releaseError) throw releaseError;
         releaseId = release.id;
       } else {
         // Create new release
@@ -1260,6 +1292,8 @@ export function ReleaseFormPage({
             contributors: track.contributors || [],
             audio_url: track.audio_url || null,
             clip_url: track.clip_url || null,
+            preview_start_seconds: track.preview_start_seconds ?? null,
+            preview_end_seconds: track.preview_end_seconds ?? null,
             duration: track.duration || null,
           };
         });
@@ -1439,6 +1473,7 @@ export function ReleaseFormPage({
   };
 
   const handleNextStep = async () => {
+    if (!validateReleaseDate(form.getValues("release_date"))) return;
     if (!ensureRegisteredLabelArtist(form.getValues("artist_name"))) {
       return;
     }
@@ -1486,7 +1521,7 @@ export function ReleaseFormPage({
               ? "Edit informasi release dan tracks"
               : currentStep === 1
                 ? "Isi informasi utama release dan upload cover/artwork sebelum menambahkan lagu."
-                : "Tambahkan track, kontributor, file audio, dan clip audio untuk release ini."}
+                : "Tambahkan track, kontributor, audio utama, dan rentang preview."}
         </p>
       </div>
       <div className="space-y-6">
@@ -1816,8 +1851,9 @@ export function ReleaseFormPage({
                     <FormItem>
                       <FormLabel>Tanggal Release</FormLabel>
                       <FormControl>
-                        <Input type="date" {...field} />
+                        <Input type="date" {...field} min={minimumReleaseDate} />
                       </FormControl>
+                      <FormDescription>Paling awal {minimumReleaseDate.split("-").reverse().join("/")} (H+7)</FormDescription>
                       <FormMessage />
                     </FormItem>
                   )}
@@ -1929,7 +1965,7 @@ export function ReleaseFormPage({
                   type="button"
                   className="gradient-primary"
                   onClick={handleNextStep}
-                  disabled={loading || paymentLoading || uploadingCover}
+                  disabled={loading || paymentLoading || uploadingCover || activeAudioUploads > 0}
                 >
                   Lanjut ke Daftar Lagu
                 </Button>
@@ -1948,7 +1984,7 @@ export function ReleaseFormPage({
                       <p className="text-sm text-muted-foreground">
                         {lyricsOnlyMode
                           ? "Edit lirik untuk setiap track."
-                          : "Kelola track, preview audio, dan file clip untuk release ini."}
+                          : "Kelola track, audio utama, dan rentang preview untuk release ini."}
                       </p>
                     </div>
                     {!lyricsOnlyMode && currentStep === 2 && (
@@ -1989,8 +2025,10 @@ export function ReleaseFormPage({
                       const trackAudioUrl = form.watch(
                         `tracks.${trackIndex}.audio_url`,
                       );
-                      const trackClipUrl = form.watch(
-                        `tracks.${trackIndex}.clip_url`,
+                      const trackClipUrl = form.watch(`tracks.${trackIndex}.clip_url`);
+                      const preview = getTrackPreview(
+                        form.watch(`tracks.${trackIndex}.preview_start_seconds`),
+                        form.watch(`tracks.${trackIndex}.preview_end_seconds`),
                       );
                       const mainTrackArtist =
                         trackArtists.find(
@@ -2035,10 +2073,10 @@ export function ReleaseFormPage({
                                 Audio
                               </Badge>
                               <Badge
-                                variant={trackClipUrl ? "default" : "outline"}
+                                variant={preview || trackClipUrl ? "default" : "outline"}
                                 className="text-xs"
                               >
-                                Clip
+                                Preview
                               </Badge>
                             </div>
                             <div className="flex flex-wrap justify-end gap-1">
@@ -2069,7 +2107,11 @@ export function ReleaseFormPage({
                                   type="button"
                                   variant="ghost"
                                   size="sm"
-                                  onClick={() => removeTrack(trackIndex)}
+                                  disabled={activeAudioUploads > 0}
+                                  onClick={() => {
+                                    if (trackAudioUrl) localAudioFiles.current.delete(trackAudioUrl);
+                                    removeTrack(trackIndex);
+                                  }}
                                   className="text-destructive hover:text-destructive"
                                 >
                                   <Trash2 className="h-4 w-4" />
@@ -2397,9 +2439,8 @@ export function ReleaseFormPage({
                           )}
 
                           {/* Media Upload Section - Hidden in lyricsOnlyMode */}
-                          {!lyricsOnlyMode &&
-                            currentStep === 2 &&
-                            expandedTracks[trackIndex] && (
+                          {!lyricsOnlyMode && currentStep === 2 && (
+                            <div hidden={!expandedTracks[trackIndex]}>
                               <MediaUploadSection
                                 trackIndex={trackIndex}
                                 releaseTitle={form.watch("title")}
@@ -2408,10 +2449,11 @@ export function ReleaseFormPage({
                                   `tracks.${trackIndex}.title`,
                                 )}
                                 trackId={form.watch(`tracks.${trackIndex}.id`)}
-                                audioUrl={
-                                  form.watch(
-                                    `tracks.${trackIndex}.audio_url`,
-                                  ) || undefined
+                                audioUrl={trackAudioUrl || undefined}
+                                preview={preview}
+                                localAudioFiles={localAudioFiles.current}
+                                onUploadingChange={(uploading) =>
+                                  setActiveAudioUploads((count) => count + (uploading ? 1 : -1))
                                 }
                                 clipUrl={
                                   form.watch(`tracks.${trackIndex}.clip_url`) ||
@@ -2427,21 +2469,20 @@ export function ReleaseFormPage({
                                     url,
                                   )
                                 }
-                                onClipChange={(url) =>
-                                  form.setValue(
-                                    `tracks.${trackIndex}.clip_url`,
-                                    url,
-                                  )
-                                }
+                                onPreviewChange={(range) => {
+                                  form.setValue(`tracks.${trackIndex}.preview_start_seconds`, range?.start ?? null);
+                                  form.setValue(`tracks.${trackIndex}.preview_end_seconds`, range?.end ?? null);
+                                }}
                                 onDurationChange={(duration) =>
                                   form.setValue(
                                     `tracks.${trackIndex}.duration`,
                                     duration,
                                   )
                                 }
-                                disabled={loading}
+                                disabled={loading || paymentLoading}
                               />
-                            )}
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -2463,7 +2504,7 @@ export function ReleaseFormPage({
                       }
                       onOpenChange(false);
                     }}
-                    disabled={loading || paymentLoading}
+                    disabled={loading || paymentLoading || activeAudioUploads > 0}
                   >
                     {currentStep === 2 && !lyricsOnlyMode ? "Kembali" : "Batal"}
                   </Button>
@@ -2473,6 +2514,7 @@ export function ReleaseFormPage({
                       disabled={
                         loading ||
                         uploadingCover ||
+                        activeAudioUploads > 0 ||
                         (release?.status === "pending_paid" && !lyricsOnlyMode)
                       }
                       className="gradient-primary"
@@ -2496,7 +2538,7 @@ export function ReleaseFormPage({
                         type="button"
                         variant="secondary"
                         onClick={handleSaveDraft}
-                        disabled={loading || paymentLoading || uploadingCover}
+                        disabled={loading || paymentLoading || uploadingCover || activeAudioUploads > 0}
                       >
                         {loading ? (
                           <>
@@ -2518,7 +2560,7 @@ export function ReleaseFormPage({
                             handlePayment();
                           }
                         }}
-                        disabled={loading || paymentLoading || uploadingCover}
+                        disabled={loading || paymentLoading || uploadingCover || activeAudioUploads > 0}
                         className="gradient-primary"
                       >
                         {paymentLoading ? (
