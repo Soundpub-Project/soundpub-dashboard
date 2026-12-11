@@ -62,7 +62,7 @@ import { Badge } from '@/components/ui/badge';
 import { Check, ChevronsUpDown } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { MediaUploadSection } from './MediaUploadSection';
-import { getMinimumReleaseDate, getTrackPreview, type LocalTrackAudio } from "@/lib/releaseMedia";
+import { getMinimumReleaseDate, getReleaseDateError, getTrackPreview, TRACK_CREDIT_NAME_HELP, type LocalTrackAudio } from "@/lib/releaseMedia";
 import { ArtistSelector } from './ArtistSelector';
 import { ContributorSelector } from './ContributorSelector';
 import { createXenditInvoice, openXenditInvoice } from '@/lib/xendit';
@@ -573,14 +573,13 @@ export function ReleaseFormDialog({
   };
 
   function validateReleaseDate(value?: string) {
-    const earliest = getMinimumReleaseDate();
-    if (!value || value === release?.release_date || value >= earliest) {
+    const message = getReleaseDateError(value, release?.release_date);
+    if (!message) {
       form.clearErrors("release_date");
       return true;
     }
 
-    const message = `Tanggal rilis paling awal ${earliest.split("-").reverse().join("/")} (H+7).`;
-    form.setError("release_date", { type: "min", message });
+    form.setError("release_date", { type: value ? "min" : "required", message });
     toast.error(message);
     return false;
   }
@@ -1263,9 +1262,9 @@ export function ReleaseFormDialog({
                     name="release_date"
                     render={({ field }) => (
                       <FormItem>
-                        <FormLabel>Tanggal Release</FormLabel>
+                        <FormLabel>Tanggal Rilis *</FormLabel>
                         <FormControl>
-                          <Input type="date" {...field} min={field.value === release?.release_date ? undefined : minimumReleaseDate} />
+                          <Input type="date" {...field} min={field.value === release?.release_date ? undefined : minimumReleaseDate} required />
                         </FormControl>
                         <FormDescription>Paling awal {minimumReleaseDate.split("-").reverse().join("/")} (H+7)</FormDescription>
                         <FormMessage />
@@ -1449,7 +1448,7 @@ export function ReleaseFormDialog({
                                   <FormControl>
                                     <Input placeholder="Nama Lengkap" {...field} />
                                   </FormControl>
-                                  <FormDescription>Minimal 2 kata. Contoh: Bobby S ❌, Bobby Sinaga ✅</FormDescription>
+                                  <FormDescription>{TRACK_CREDIT_NAME_HELP}</FormDescription>
                                   <FormMessage />
                                 </FormItem>
                               )}
@@ -1464,7 +1463,7 @@ export function ReleaseFormDialog({
                                   <FormControl>
                                     <Input placeholder="Nama Lengkap" {...field} />
                                   </FormControl>
-                                  <FormDescription>Minimal 2 kata. Contoh: Bobby S ❌, Bobby Sinaga ✅</FormDescription>
+                                  <FormDescription>{TRACK_CREDIT_NAME_HELP}</FormDescription>
                                   <FormMessage />
                                 </FormItem>
                               )}

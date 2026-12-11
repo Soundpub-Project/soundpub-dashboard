@@ -1,5 +1,7 @@
 export const MAX_TRACK_AUDIO_BYTES = 100 * 1024 * 1024;
 export const TRACK_PREVIEW_SECONDS = 60;
+export const TRACK_CREDIT_NAME_HELP =
+  'Gunakan nama asli lengkap sesuai KTP, minimal 2 kata. Hindari nama panggung dan alias untuk mengurangi risiko rilis ditolak oleh DSP seperti Spotify.';
 
 export type TrackPreview = { start: number; end: number };
 export type LocalTrackAudio = { file: File; duration: number | null };
@@ -26,4 +28,14 @@ export function getMinimumReleaseDate(now = new Date()): string {
   const month = Number(parts.find(({ type }) => type === 'month')?.value);
   const day = Number(parts.find(({ type }) => type === 'day')?.value);
   return new Date(Date.UTC(year, month - 1, day + 7)).toISOString().slice(0, 10);
+}
+
+export function getReleaseDateError(value: string | undefined, existingDate?: string | null): string | undefined {
+  if (!value) return 'Tanggal rilis wajib diisi.';
+  if (value === existingDate) return;
+
+  const earliest = getMinimumReleaseDate();
+  if (value < earliest) {
+    return `Tanggal rilis paling awal ${earliest.split('-').reverse().join('/')} (H+7).`;
+  }
 }
