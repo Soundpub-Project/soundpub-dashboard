@@ -150,6 +150,7 @@ Deno.serve(async (req) => {
         .update({ status: 'pending_paid' })
         .eq('id', payment.release_id)
         .neq('status', 'active')
+        .neq('status', 'migrating')
 
       if (releaseUpdateError) {
         console.error('Release update error:', releaseUpdateError)
@@ -223,7 +224,7 @@ Deno.serve(async (req) => {
 
   } catch (error) {
     console.error('Webhook error:', error)
-    return jsonResponse({ error: error?.message || 'Internal server error' }, 500)
+    return jsonResponse({ error: error instanceof Error ? error.message : 'Internal server error' }, 500)
   }
 })
 

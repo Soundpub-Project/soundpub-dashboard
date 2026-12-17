@@ -9,7 +9,7 @@ import JSZip from 'jszip';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
-import { ReleaseStatusBadge } from '@/components/releases/ReleaseStatusBadge';
+import { getReleaseStatusLabel, ReleaseStatusBadge } from '@/components/releases/ReleaseStatusBadge';
 import { Button } from '@/components/ui/button';
 import { Separator } from '@/components/ui/separator';
 import { Slider } from '@/components/ui/slider';
@@ -1092,7 +1092,7 @@ export default function ReleaseDetail() {
               <div className="relative"><span className="absolute -left-[26px] top-1 h-3 w-3 rounded-full bg-primary" /><p className="font-medium">Rilisan dibuat</p><p className="text-sm text-muted-foreground">{formatDate(release.created_at)}</p></div>
               {release.rejection_reason && <div className="relative"><span className="absolute -left-[26px] top-1 h-3 w-3 rounded-full bg-destructive" /><p className="font-medium">Rilisan ditolak</p><p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{release.rejection_reason}</p><p className="mt-1 text-xs text-muted-foreground">Menunggu perbaikan dari artist/label</p></div>}
               {release.rejection_reason && release.status !== 'rejected' && <div className="relative"><span className="absolute -left-[26px] top-1 h-3 w-3 rounded-full bg-amber-500" /><p className="font-medium">Revisi dikirim ulang</p><p className="text-sm text-muted-foreground">Status kembali ke pending untuk review admin</p></div>}
-              <div className="relative"><span className="absolute -left-[26px] top-1 h-3 w-3 rounded-full bg-primary" /><p className="font-medium">Status saat ini: <span className="capitalize">{release.status}</span></p><p className="text-sm text-muted-foreground">Terakhir diperbarui: {formatDate(release.updated_at || release.created_at)}</p></div>
+              <div className="relative"><span className="absolute -left-[26px] top-1 h-3 w-3 rounded-full bg-primary" /><p className="font-medium">Status saat ini: <span>{getReleaseStatusLabel(release.status)}</span></p><p className="text-sm text-muted-foreground">Terakhir diperbarui: {formatDate(release.updated_at || release.created_at)}</p></div>
             </div>
           </DialogContent>
         </Dialog>
@@ -1114,7 +1114,7 @@ export default function ReleaseDetail() {
                     ['Label', labelInfo?.full_name || 'Unknown Label'],
                     ['Tipe Rilisan', release.release_type || '-'],
                     ['Genre', release.genre || '-'],
-                    ['Status', release.status],
+                    ['Status', getReleaseStatusLabel(release.status)],
                     ['Tanggal Rilis', formatDate(release.release_date)],
                     ['Dibuat', formatDate(release.created_at)],
                     ...(isCustomLabelRelease

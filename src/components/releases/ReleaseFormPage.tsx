@@ -1050,7 +1050,7 @@ export function ReleaseFormPage({
           .eq("artist_name", values.artist_name.trim())
           .eq("release_type", values.release_type)
           .is("archived_at", null)
-          .in("status", ["draft", "pending", "pending_paid", "processing", "revision_submitted", "active"])
+          .in("status", ["draft", "pending", "pending_paid", "processing", "migrating", "revision_submitted", "active"])
           .limit(1)
           .maybeSingle();
 
@@ -1235,7 +1235,7 @@ export function ReleaseFormPage({
           .eq("artist_name", values.artist_name.trim())
           .eq("release_type", values.release_type)
           .is("archived_at", null)
-          .in("status", ["draft", "pending", "pending_paid", "processing", "revision_submitted", "active"])
+          .in("status", ["draft", "pending", "pending_paid", "processing", "migrating", "revision_submitted", "active"])
           .limit(1)
           .maybeSingle();
 
@@ -1937,6 +1937,7 @@ export function ReleaseFormPage({
                             <SelectItem value="processing">
                               Processing
                             </SelectItem>
+                            {isEditMode && <SelectItem value="migrating">Proses Migrasi</SelectItem>}
                             <SelectItem value="active">Active</SelectItem>
                             <SelectItem value="rejected">Rejected</SelectItem>
                             <SelectItem value="inactive">Inactive</SelectItem>

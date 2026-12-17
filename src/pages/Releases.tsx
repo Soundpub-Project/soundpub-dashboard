@@ -40,10 +40,10 @@ import {
   PaginationNext,
   PaginationPrevious,
 } from '@/components/ui/pagination';
-import { Disc3, Search, Plus, Loader2, Pencil, Eye, MoreHorizontal, Trash2, Archive, ArchiveRestore, CheckSquare, Beaker, Filter, X, CheckCircle, DollarSign } from 'lucide-react';
+import { Disc3, Search, Plus, Loader2, Pencil, Eye, MoreHorizontal, Trash2, Archive, ArchiveRestore, CheckSquare, Beaker, Filter, X, CheckCircle, DollarSign, ArrowRightLeft } from 'lucide-react';
 import { ActivateReleaseModal } from '@/components/releases/ActivateReleaseModal';
 import { RejectReleaseModal } from '@/components/releases/RejectReleaseModal';
-import { ReleaseStatusBadge } from '@/components/releases/ReleaseStatusBadge';
+import { getReleaseStatusLabel, ReleaseStatusBadge } from '@/components/releases/ReleaseStatusBadge';
 
 import { DeleteReleaseDialog } from '@/components/releases/DeleteReleaseDialog';
 import { ArchiveReleaseDialog } from '@/components/releases/ArchiveReleaseDialog';
@@ -100,6 +100,7 @@ export default function Releases() {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkLoading, setBulkLoading] = useState(false);
   const [bulkStatus, setBulkStatus] = useState('');
+  const [migrationReleaseId, setMigrationReleaseId] = useState<string | null>(null);
 
   // Filters
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -187,6 +188,7 @@ export default function Releases() {
       pending: 'Menunggu Pembayaran',
       pending_paid: 'Sudah Dibayar',
       processing: 'Proses',
+      migrating: getReleaseStatusLabel('migrating'),
       draft: 'Draft',
       rejected: 'Rejected',
       revision_submitted: 'Revisi Diajukan',
@@ -212,6 +214,33 @@ export default function Releases() {
     }
   };
 
+  const handleMarkMigration = async (release: Release) => {
+    if (!isAdmin || release.archived_at || migrationReleaseId || bulkLoading) return;
+
+    setMigrationReleaseId(release.id);
+    try {
+      const { data, error } = await supabase.from('releases')
+        .update({ status: 'migrating' })
+        .eq('id', release.id)
+        .eq('status', release.status)
+        .is('archived_at', null)
+        .select('id')
+        .maybeSingle();
+      if (error) throw error;
+      if (!data) {
+        toast.error('Status rilis sudah berubah. Coba lagi dari daftar terbaru.');
+      } else {
+        toast.success(`“${release.title}” masuk Proses Migrasi.`);
+      }
+      await fetchReleases();
+    } catch (error) {
+      toast.error('Gagal menandai rilis untuk migrasi.');
+      console.error('Release status update failed:', error);
+    } finally {
+      setMigrationReleaseId(null);
+    }
+  };
+
   const handleOpenActivateDialog = (release: Release) => {
     setSelectedRelease(release);
     setActivateDialogOpen(true);
@@ -224,7 +253,7 @@ export default function Releases() {
 
   // Get unique values for filters
   const uniqueStatuses = useMemo(() => {
-    return [...new Set(releases.map(r => r.status))].sort();
+    return [...new Set(['migrating', ...releases.map(r => r.status)])].sort();
   }, [releases]);
 
   const uniqueLabels = useMemo(() => {
@@ -348,6 +377,21 @@ export default function Releases() {
               {release.status === 'revision_submitted' ? 'Tinjau Revisi' : 'Konfirmasi'}
             </DropdownMenuItem>
           )}
+          {isAdmin && !release.archived_at && release.status !== 'migrating' && (
+            <DropdownMenuItem
+              disabled={migrationReleaseId !== null || bulkLoading}
+              onClick={() => handleMarkMigration(release)}
+            >
+              <ArrowRightLeft className="mr-2 h-4 w-4" />
+              Tandai Proses Migrasi
+            </DropdownMenuItem>
+          )}
+          {release.status === 'migrating' && !release.archived_at && isAdmin && (
+            <DropdownMenuItem onClick={() => handleOpenActivateDialog(release)}>
+              <CheckCircle className="mr-2 h-4 w-4 text-green-600" />
+              Aktifkan
+            </DropdownMenuItem>
+          )}
           {release.status === 'processing' && isAdmin && (
             <>
               <DropdownMenuItem onClick={() => handleOpenActivateDialog(release)}>
@@ -458,19 +502,27 @@ export default function Releases() {
   };
 
   const handleBulkStatusChange = async () => {
-    if (selectedIds.length === 0 || !bulkStatus) return;
+    if (selectedIds.length === 0 || !bulkStatus || bulkLoading || migrationReleaseId ||
+        (bulkStatus === 'migrating' && (!isAdmin || showArchived))) return;
 
     setBulkLoading(true);
     try {
-      const { error } = await supabase
-        .from('releases')
+      const update = supabase.from('releases')
         .update({ status: bulkStatus, updated_at: new Date().toISOString() })
         .in('id', selectedIds);
+      const { data, error } = await (bulkStatus === 'migrating' ? update.is('archived_at', null) : update)
+        .select('id');
 
       if (error) throw error;
 
-      toast.success(`${selectedIds.length} release berhasil diubah ke status ${getStatusLabel(bulkStatus)}`);
-      fetchReleases();
+      const updatedCount = data?.length ?? 0;
+      if (updatedCount > 0) {
+        toast.success(`${updatedCount} rilis berhasil diubah ke status ${getStatusLabel(bulkStatus)}`);
+      }
+      if (updatedCount < selectedIds.length) {
+        toast.error(`${selectedIds.length - updatedCount} rilis gagal diubah.`);
+      }
+      await fetchReleases();
       setSelectedIds([]);
       setBulkStatus('');
     } catch (error: any) {
@@ -597,14 +649,14 @@ export default function Releases() {
                 <Filter className="hidden h-4 w-4 text-muted-foreground sm:block" />
                 
                 <Select value={statusFilter} onValueChange={setStatusFilter}>
-                  <SelectTrigger className="h-9 w-full sm:w-[130px]">
+                  <SelectTrigger aria-label="Filter status rilis" className="h-9 w-full sm:w-auto">
                     <SelectValue placeholder="Status" />
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="all">Semua Status</SelectItem>
                     {uniqueStatuses.map((status) => (
                       <SelectItem key={status} value={status} className="capitalize">
-                        {status}
+                        {status === 'migrating' ? getReleaseStatusLabel(status) : status}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -679,11 +731,13 @@ export default function Releases() {
                 </span>
                 <div className="flex-1" />
                 <Select value={bulkStatus} onValueChange={setBulkStatus} disabled={bulkLoading}>
-                  <SelectTrigger className="h-9 w-[180px]">
+                  <SelectTrigger aria-label="Status rilis terpilih" className="h-9 w-[180px]">
                     <SelectValue placeholder="Ubah status..." />
                   </SelectTrigger>
                   <SelectContent>
-                    {['active', 'pending', 'pending_paid', 'processing', 'revision_submitted', 'draft', 'rejected', 'inactive'].map((status) => (
+                    {['active', 'pending', 'pending_paid', 'processing', 'revision_submitted', 'draft', 'rejected', 'inactive',
+                      ...(isAdmin && !showArchived ? ['migrating'] : []),
+                    ].map((status) => (
                       <SelectItem key={status} value={status}>
                         {getStatusLabel(status)}
                       </SelectItem>
@@ -694,7 +748,7 @@ export default function Releases() {
                   variant="outline"
                   size="sm"
                   onClick={handleBulkStatusChange}
-                  disabled={bulkLoading || !bulkStatus}
+                  disabled={bulkLoading || migrationReleaseId !== null || !bulkStatus}
                 >
                   {bulkLoading && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
                   Ubah Status
@@ -776,12 +830,16 @@ export default function Releases() {
                               <p className="truncate font-semibold leading-tight">{release.title}</p>
                               <p className="truncate text-sm text-muted-foreground">{release.artist_name}</p>
                             </div>
-                            <Badge
-                              variant={getStatusBadge(release.status)}
-                              className={`shrink-0 capitalize ${release.status === 'pending_paid' ? 'bg-green-600 text-white border-green-600' : ''}`}
-                            >
-                              {getStatusLabel(release.status)}
-                            </Badge>
+                            {release.status === 'migrating' ? (
+                              <ReleaseStatusBadge status={release.status} />
+                            ) : (
+                              <Badge
+                                variant={getStatusBadge(release.status)}
+                                className={`shrink-0 capitalize ${release.status === 'pending_paid' ? 'bg-green-600 text-white border-green-600' : ''}`}
+                              >
+                                {getStatusLabel(release.status)}
+                              </Badge>
+                            )}
                           </div>
                           <div className="flex flex-wrap gap-2 text-xs">
                             <Badge variant="outline" className="capitalize">{release.release_type}</Badge>

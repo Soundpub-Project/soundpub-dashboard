@@ -1321,6 +1321,7 @@ export function ReleaseFormDialog({
                             </FormControl>
                             <SelectContent className="z-50">
                               <SelectItem value="pending">Pending</SelectItem>
+                              {isEditMode && <SelectItem value="migrating">Proses Migrasi</SelectItem>}
                               <SelectItem value="active">Active</SelectItem>
                               <SelectItem value="rejected">Rejected</SelectItem>
                               <SelectItem value="inactive">Inactive</SelectItem>

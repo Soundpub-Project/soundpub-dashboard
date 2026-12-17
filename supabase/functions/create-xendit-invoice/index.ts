@@ -94,6 +94,20 @@ Deno.serve(async (req) => {
     const supabase = createSoundpubClient(supabaseUrl, supabaseServiceKey)
     const xenditAuth = btoa(`${xenditSecretKey}:`)
 
+    const { data: release, error: releaseError } = await supabase
+      .from('releases')
+      .select('id, title, artist_name, label_id, created_by, status, release_type, distribution_service, custom_label_name, custom_record_name')
+      .eq('id', releaseId)
+      .single()
+
+    if (releaseError || !release) {
+      return jsonResponse({ error: 'Release not found', details: releaseError?.message }, 404)
+    }
+
+    if (release.status === 'migrating') {
+      return jsonResponse({ error: 'Rilis sedang dalam proses migrasi' }, 409)
+    }
+
     const { data: existingPayment, error: existingPaymentError } = await supabase
       .from('release_payments')
       .select('*')
@@ -142,6 +156,7 @@ Deno.serve(async (req) => {
             .update({ status: 'pending_paid' })
             .eq('id', existingPayment.release_id)
             .neq('status', 'active')
+            .neq('status', 'migrating')
 
           return jsonResponse({ error: 'Invoice ini sudah dibayar', invoice_id: existingPayment.xendit_invoice_id }, 409)
         }
@@ -163,16 +178,6 @@ Deno.serve(async (req) => {
       } catch (error) {
         console.warn('Could not verify existing invoice, creating new one:', error)
       }
-    }
-
-    const { data: release, error: releaseError } = await supabase
-      .from('releases')
-      .select('id, title, artist_name, label_id, created_by, status, release_type, distribution_service, custom_label_name, custom_record_name')
-      .eq('id', releaseId)
-      .single()
-
-    if (releaseError || !release) {
-      return jsonResponse({ error: 'Release not found', details: releaseError?.message }, 404)
     }
 
     if (release.status === 'pending_paid' || release.status === 'active') {
@@ -205,7 +210,7 @@ Deno.serve(async (req) => {
         .eq('id', user.id)
         .maybeSingle()
 
-      if (artistProfile?.parent_label_id === release.label_id && !['suspended', 'deleted'].includes(String(artistProfile.status || '').toLowerCase())) {
+      if (artistProfile && artistProfile.parent_label_id === release.label_id && !['suspended', 'deleted'].includes(String(artistProfile.status || '').toLowerCase())) {
         const { data: parentRole } = await supabase
           .from('user_roles')
           .select('user_id')
@@ -414,6 +419,6 @@ Deno.serve(async (req) => {
     })
   } catch (error) {
     console.error('create-xendit-invoice error:', error)
-    return jsonResponse({ error: error?.message || 'Internal server error' }, 500)
+    return jsonResponse({ error: error instanceof Error ? error.message : 'Internal server error' }, 500)
   }
 })
