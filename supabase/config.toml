@@ -79,3 +79,6 @@ verify_jwt = false
 
 [functions.reset-password]
 verify_jwt = false
+
+[functions.admin-share-track-audio]
+verify_jwt = false

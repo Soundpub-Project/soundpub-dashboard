@@ -72,46 +72,12 @@ const contractStageButtons = [
 
 const contractStatusOrder = ['draft', 'generated', 'stamping_pending', 'stamped', 'signed', 'active', 'void'] as const;
 
-const pdfServiceUrl = (import.meta as { env?: Record<string, string> }).env?.VITE_PDF_SERVICE_URL || 'http://localhost:3001';
 const contractBucket = (import.meta as { env?: Record<string, string> }).env?.VITE_CONTRACT_BUCKET || 'contracts';
-
-const templatePath = 'FINAL%20-%20DRAFT%20KONTRAK%20Soundpub%20COMPLETE.docx';
 
 const getContractStatusIndex = (status?: string | null) => {
   if (!status) return -1;
   return contractStatusOrder.indexOf(status as (typeof contractStatusOrder)[number]);
 };
-
-const formatContractDateText = () => {
-  const now = new Date();
-  return now.toLocaleDateString('id-ID', {
-    day: 'numeric',
-    month: 'long',
-    year: 'numeric',
-  });
-};
-
-const buildContractData = (registration: CopyrightRegistration, contract: CopyrightContract | null) => ({
-  nama_pihak_kedua: registration.legal_name,
-  nomor_surat: registration.contract_number || contract?.contract_number || '-',
-  nomor_ktp: '-',
-  nomor_npwp: '-',
-  nomor_rekening: '-',
-  nama_bank: '-',
-  alamat: '-',
-  unit_cabang: 'Soundpub',
-  nomor_telp: '-',
-  tempat_lahir: '-',
-  tanggal_lahir: '-',
-  tanggal_nomor: formatContractDateText(),
-  tanggal_text: formatContractDateText(),
-  email: registration.email,
-  file_lampiran_ktp: '-',
-  file_lampiran_npwp: '-',
-  composer_code: registration.composer_code || '-',
-  applicant_type: registration.applicant_type,
-  contract_status: contract?.status || registration.status,
-});
 
 const statusStyles: Record<string, string> = {
   draft: 'bg-slate-500/20 text-slate-500',
@@ -242,9 +208,9 @@ export default function CopyrightRegistrationReview() {
   }, [selected?.id]);
 
   const updateStatus = async (status: string) => {
-    if (!selected) return;
+    if (!selected || savingId) return;
     setSavingId(selected.id);
-    const { error } = await supabase.rpc('admin_review_copyright_registration', {
+    const { data: updated, error } = await supabase.rpc('admin_review_copyright_registration', {
       _registration_id: selected.id,
       _status: status,
       _admin_notes: null,
@@ -260,13 +226,15 @@ export default function CopyrightRegistrationReview() {
     }
 
     toast.success('Status pendaftaran diperbarui');
-    const { data } = await supabase
-      .from('copyright_registrations')
-      .select('id, legal_name, email, status, composer_code, contract_number, applicant_type, submitted_at, reviewed_at, approved_at, rejected_at, admin_notes, revision_notes, created_at, updated_at')
-      .order('updated_at', { ascending: false });
-    const nextRows = (data ?? []) as CopyrightRegistration[];
-    setRegistrations(nextRows);
-    setSelectedId((current) => nextRows.find((item) => item.id === current)?.id ?? nextRows[0]?.id ?? null);
+    if (updated) {
+      setRegistrations((rows) => rows.map((row) => row.id === selected.id ? updated as CopyrightRegistration : row));
+    }
+    if (status === 'approved') {
+      const { data, error: contractError } = await supabase
+        .from('copyright_contracts').select('*').eq('registration_id', selected.id).maybeSingle();
+      if (contractError) toast.error('Status tersimpan, tetapi detail kontrak gagal dimuat.');
+      else setSelectedContract(data as CopyrightContract | null);
+    }
   };
 
   const updateContractStatus = async (status: string) => {
@@ -320,26 +288,32 @@ export default function CopyrightRegistrationReview() {
   const canDownloadDraftPdf = selectedPayment?.payment_status === 'paid';
 
   const downloadDraftPdf = async () => {
-    if (!selected) return;
+    if (!selected || savingId || !isAdmin) return;
     if (!canDownloadDraftPdf) {
       toast.error('Draft PDF hanya bisa diunduh setelah pembayaran Rp100.000 berstatus paid.');
       return;
     }
 
+    setSavingId(selected.id);
     try {
-      const response = await fetch(`${pdfServiceUrl}/api/contracts/generate-pdf`, {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session) throw new Error('Sesi login berakhir. Silakan masuk kembali.');
+      const response = await fetch('/api/contracts/generate-pdf', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          templatePath,
-          registrationId: selected.id,
-          contractData: buildContractData(selected, selectedContract),
-        }),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({ registrationId: selected.id }),
       });
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}));
         throw new Error(errorData.error || 'Gagal generate PDF draft');
+      }
+
+      if (!response.headers.get('Content-Type')?.includes('application/pdf')) {
+        throw new Error('Layanan menghasilkan respons selain PDF.');
       }
 
       const blob = await response.blob();
@@ -348,10 +322,12 @@ export default function CopyrightRegistrationReview() {
       link.href = objectUrl;
       link.download = `Soundpub-contract-draft-${selected.id}.pdf`;
       link.click();
-      URL.revokeObjectURL(objectUrl);
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
       toast.success('Draft PDF berhasil diunduh');
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Gagal download PDF draft');
+    } finally {
+      setSavingId(null);
     }
   };
 

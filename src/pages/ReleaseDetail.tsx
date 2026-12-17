@@ -41,6 +41,7 @@ import {
   SkipBack,
   SkipForward,
   Download,
+  Copy,
   AlertCircle,
   Eye,
   FileText,
@@ -157,6 +158,7 @@ export default function ReleaseDetail() {
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
   const [downloadingTrackId, setDownloadingTrackId] = useState<string | null>(null);
+  const [copyingTrackId, setCopyingTrackId] = useState<string | null>(null);
   const [downloadingReleasePackage, setDownloadingReleasePackage] = useState(false);
   const [downloadingCover, setDownloadingCover] = useState(false);
 
@@ -351,6 +353,37 @@ export default function ReleaseDetail() {
   const playNext = () => {
     if (currentTrackIndex !== null && currentTrackIndex < tracksWithAudio.length - 1) {
       playTrack(currentTrackIndex + 1);
+    }
+  };
+
+  const copyAudioLink = async (track: Track) => {
+    if (!isAdmin || copyingTrackId) return;
+    setCopyingTrackId(track.id);
+    try {
+      const link = supabase.functions.invoke<{ url: string; expires_in: number | null }>('admin-share-track-audio', {
+        body: { track_id: track.id },
+      }).then(async ({ data, error }) => {
+        if (error) {
+          const body = error.context instanceof Response ? await error.context.json().catch(() => null) : null;
+          throw new Error(body?.error || 'Link audio tidak berhasil dibuat.');
+        }
+        if (!data?.url) throw new Error('Link audio tidak berhasil dibuat.');
+        return data;
+      });
+      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+        await Promise.all([link, navigator.clipboard.write([new ClipboardItem({
+          'text/plain': link.then(({ url }) => new Blob([url], { type: 'text/plain' })),
+        })])]);
+      } else {
+        await navigator.clipboard.writeText((await link).url);
+      }
+      const { expires_in } = await link;
+      toast.success(expires_in ? 'Link audio disalin. Berlaku 15 menit.' : 'Link audio disalin.');
+    } catch (error) {
+      toast.error(error instanceof Error && error.name !== 'NotAllowedError'
+        ? error.message : 'Gagal menyalin link audio. Periksa izin clipboard.');
+    } finally {
+      setCopyingTrackId(null);
     }
   };
 
@@ -858,20 +891,38 @@ export default function ReleaseDetail() {
                               {isAdmin && (
                                 <TableCell>
                                   {track.audio_url ? (
-                                    <Button
-                                      variant="ghost"
-                                      size="icon"
-                                      className="h-8 w-8"
-                                      onClick={() => downloadAudio(track, track.audio_url!)}
-                                      disabled={downloadingTrackId === track.id}
-                                      title="Download full audio"
-                                    >
-                                      {downloadingTrackId === track.id ? (
-                                        <Loader2 className="h-4 w-4 animate-spin" />
-                                      ) : (
-                                        <Download className="h-4 w-4" />
-                                      )}
-                                    </Button>
+                                    <div className="flex items-center gap-1">
+                                      <Button
+                                        variant="ghost"
+                                        size="icon"
+                                        className="h-8 w-8"
+                                        onClick={() => downloadAudio(track, track.audio_url!)}
+                                        disabled={downloadingTrackId === track.id}
+                                        aria-label="Unduh audio asli"
+                                        title="Unduh audio asli"
+                                      >
+                                        {downloadingTrackId === track.id ? (
+                                          <Loader2 className="h-4 w-4 animate-spin" />
+                                        ) : (
+                                          <Download className="h-4 w-4" />
+                                        )}
+                                      </Button>
+                                      <Button
+                                        variant="ghost"
+                                        size="icon"
+                                        className="h-8 w-8"
+                                        onClick={() => copyAudioLink(track)}
+                                        disabled={copyingTrackId !== null}
+                                        aria-label="Salin link audio"
+                                        title="Salin link audio"
+                                      >
+                                        {copyingTrackId === track.id ? (
+                                          <Loader2 className="h-4 w-4 animate-spin" />
+                                        ) : (
+                                          <Copy className="h-4 w-4" />
+                                        )}
+                                      </Button>
+                                    </div>
                                   ) : (
                                     <span className="text-xs text-muted-foreground">-</span>
                                   )}

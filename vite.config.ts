@@ -8,6 +8,9 @@ export default defineConfig(({ mode }) => ({
   server: {
     host: "::",
     port: 8181,
+    proxy: {
+      '/api/contracts/generate-pdf': 'http://localhost:3001',
+    },
     allowedHosts: [
       "all",
       // "dev-dashboard.Soundpub.xyz",
