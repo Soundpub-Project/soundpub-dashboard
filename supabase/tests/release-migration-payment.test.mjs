@@ -28,25 +28,35 @@ const environment = {
 };
 
 test('invoice creation stops before payment lookup for a migrating release', async () => {
+  let actor = 'owner';
   const client = {
-    auth: { getUser: async () => ({ data: { user: { id: 'actor' } } }) },
+    auth: { getUser: async () => ({ data: { user: { id: actor } } }) },
     from(table) {
+      if (table === 'user_roles') {
+        return { select: () => ({ eq: async () => ({ data: [{ role: 'artist' }] }) }) };
+      }
       assert.equal(table, 'releases');
       return {
         select() { return this; },
         eq() { return this; },
-        async single() { return { data: { status: 'migrating' } }; },
+        async single() { return { data: { status: 'migrating', created_by: 'owner' } }; },
       };
     },
   };
   const handler = loadFunction('create-xendit-invoice', client, environment);
-  const response = await handler(new Request('https://example.test', {
+  const invoiceRequest = () => new Request('https://example.test', {
     method: 'POST',
     headers: { Authorization: 'Bearer mock-session' },
     body: JSON.stringify({ release_id: 'release-1' }),
-  }));
+  });
+  const response = await handler(invoiceRequest());
   assert.equal(response.status, 409);
   assert.match((await response.json()).error, /proses migrasi/);
+
+  actor = 'other-user';
+  const denied = await handler(invoiceRequest());
+  assert.equal(denied.status, 403);
+  assert.doesNotMatch((await denied.json()).error, /proses migrasi/);
 });
 
 test('paid invoice updates the payment and preserves a migrating release', async () => {

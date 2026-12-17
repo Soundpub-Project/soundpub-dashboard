@@ -104,6 +104,22 @@ Deno.serve(async (req) => {
       return jsonResponse({ error: 'Release not found', details: releaseError?.message }, 404)
     }
 
+    const { data: roleRows, error: roleError } = await supabase
+      .from('user_roles')
+      .select('role')
+      .eq('user_id', user.id)
+
+    if (roleError) {
+      console.error('User role lookup error:', roleError)
+      return jsonResponse({ error: 'Gagal memverifikasi izin user', details: roleError.message }, 500)
+    }
+
+    const isAdmin = roleRows?.some((row: { role: string }) => row.role === 'admin' || row.role === 'superadmin')
+    const canCreateInvoice = isAdmin || release.created_by === user.id || release.label_id === user.id
+    if (!canCreateInvoice) {
+      return jsonResponse({ error: 'User tidak berhak membuat invoice untuk release ini' }, 403)
+    }
+
     if (release.status === 'migrating') {
       return jsonResponse({ error: 'Rilis sedang dalam proses migrasi' }, 409)
     }
@@ -182,22 +198,6 @@ Deno.serve(async (req) => {
 
     if (release.status === 'pending_paid' || release.status === 'active') {
       return jsonResponse({ error: 'Release sudah dibayar atau aktif' }, 409)
-    }
-
-    const { data: roleRows, error: roleError } = await supabase
-      .from('user_roles')
-      .select('role')
-      .eq('user_id', user.id)
-
-    if (roleError) {
-      console.error('User role lookup error:', roleError)
-      return jsonResponse({ error: 'Gagal memverifikasi izin user', details: roleError.message }, 500)
-    }
-
-    const isAdmin = roleRows?.some((row: { role: string }) => row.role === 'admin' || row.role === 'superadmin')
-    const canCreateInvoice = isAdmin || release.created_by === user.id || release.label_id === user.id
-    if (!canCreateInvoice) {
-      return jsonResponse({ error: 'User tidak berhak membuat invoice untuk release ini' }, 403)
     }
 
     const isArtist = roleRows?.some((row: { role: string }) => row.role === 'artist')
